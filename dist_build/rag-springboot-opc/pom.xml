@@ -61,6 +61,13 @@
             <artifactId>opendataloader-pdf-core</artifactId>
             <version>1.0.0</version>
         </dependency>
+        <!-- HWP 5.0 바이너리 파싱 -->
+        <dependency>
+            <groupId>kr.dogfoot</groupId>
+            <artifactId>hwplib</artifactId>
+            <version>1.1.1</version>
+        </dependency>
+        <!-- HWPX: ZIP+XML 구조이므로 표준 Java API로 파싱 (별도 라이브러리 불필요) -->
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
@@ -73,6 +80,9 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <jvmArguments>-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</jvmArguments>
+                </configuration>
             </plugin>
         </plugins>
     </build>

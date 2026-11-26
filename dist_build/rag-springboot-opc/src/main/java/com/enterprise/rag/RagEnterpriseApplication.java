@@ -8,7 +8,9 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.ko.KoreanAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.*;
 import org.apache.lucene.index.*;
 import org.apache.lucene.queryparser.classic.QueryParser;
@@ -29,6 +31,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import javax.annotation.PostConstruct;
@@ -136,6 +139,13 @@ class SearchResultChunk {
     private String articleTitle;
     private String content;
     private double rrfScore;
+    // 유치원 메타데이터 (표준 파일명 패턴 적용 시 채워짐)
+    private String fullCode;
+    private String region;
+    private String office;
+    private String kindergartenName;
+    private String year;
+    private String version;
 }
 
 @Data
@@ -148,6 +158,23 @@ class FaqItem {
     private String standardAnswer;
     private String referenceDoc;
     private float[] questionVector;
+}
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+class KindergartenPdfMeta {
+    private String fullCode;          // F100000277 (레지스트리·색인 키)
+    private String regionCode;        // F (시도 식별자)
+    private String kindergartenCode;  // 100000277
+    private String kindergartenName;  // 광주산수초등학교병설유치원
+    private int year;                 // 2026
+    private int version;              // 1
+    private String region;            // 광주 (시도 폴더명)
+    private String office;            // 광주교육지원청 (교육청 폴더명)
+    private String filePath;          // 상대경로
+    private boolean standardPattern;  // 파일명 패턴 매칭 여부
 }
 
 @Data
@@ -168,13 +195,23 @@ class AgentVerificationResult {
 @Service
 class OpenDataLoaderClientService {
 
-    private final RestTemplate restTemplate = new RestTemplate();
+    private final RestTemplate restTemplate = buildRestTemplate();
 
     @Value("${ai.bgem3.base-url:https://your-org-bge-m3.hf.space}")
     private String bgeM3BaseUrl;
 
     @Value("${ai.bgem3.api-key:}")
     private String bgeM3ApiKey;
+
+    @Value("${rag.parse.output.dir:}")
+    private String parseOutputDir;
+
+    private static RestTemplate buildRestTemplate() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(30_000);   // 연결 30초
+        factory.setReadTimeout(300_000);     // 응답 5분 (BGE-M3 대량 배치 처리 고려)
+        return new RestTemplate(factory);
+    }
 
     private HttpHeaders createAuthHeaders() {
         HttpHeaders headers = new HttpHeaders();
@@ -190,22 +227,28 @@ class OpenDataLoaderClientService {
      * 페이지 및 조항(제N조) 단위로 구조화 청킹 수행
      */
     public OpenDataLoaderResponse parsePdfDocument(File pdfFile) {
-        Path tempOutputDir = null;
+        // rag.parse.output.dir 설정 시 고정 경로 사용 (파싱 결과 보존)
+        // 미설정 시 임시 폴더 사용 후 삭제
+        boolean persistOutput = parseOutputDir != null && !parseOutputDir.isBlank();
+        Path outputDir = null;
         try {
-            tempOutputDir = Files.createTempDirectory("odl_out_");
+            if (persistOutput) {
+                outputDir = Paths.get(parseOutputDir);
+                if (!Files.exists(outputDir)) Files.createDirectories(outputDir);
+            } else {
+                outputDir = Files.createTempDirectory("odl_out_");
+            }
 
-            // OpenDataLoader Java API 설정 및 실행 (Markdown 구조 추출)
             Config config = new Config();
-            config.setOutputFolder(tempOutputDir.toAbsolutePath().toString());
+            config.setOutputFolder(outputDir.toAbsolutePath().toString());
             config.setGenerateMarkdown(true);
-            config.setGenerateJSON(false);
+            config.setGenerateJSON(persistOutput); // 보존 모드일 때만 JSON도 생성
             config.setGenerateHtml(false);
 
             OpenDataLoaderPDF.processFile(pdfFile.getAbsolutePath(), config);
 
-            // 추출된 Markdown 파일을 읽어 페이지 및 조항(제N조) 기준으로 청킹
             String baseName = pdfFile.getName().replaceAll("(?i)\\.pdf$", "");
-            Path mdPath = tempOutputDir.resolve(baseName + ".md");
+            Path mdPath = outputDir.resolve(baseName + ".md");
             String markdownText = Files.exists(mdPath)
                     ? Files.readString(mdPath, StandardCharsets.UTF_8)
                     : "";
@@ -213,16 +256,17 @@ class OpenDataLoaderClientService {
             List<ParsedChunkDto> chunks = splitMarkdownIntoArticleChunks(pdfFile.getName(), markdownText);
             int maxPage = chunks.stream().mapToInt(ParsedChunkDto::getPageNumber).max().orElse(1);
 
-            log.info("[OpenDataLoader Java] 로컬 PDF 파싱 완료: {} (총 {}청크)", pdfFile.getName(), chunks.size());
+            log.info("[OpenDataLoader Java] PDF 파싱 완료: {} ({}청크, 출력={})",
+                    pdfFile.getName(), chunks.size(), persistOutput ? outputDir : "임시");
             return new OpenDataLoaderResponse(pdfFile.getName(), maxPage, chunks);
         } catch (Exception e) {
             log.error("[OpenDataLoader Java] PDF 파싱 실패: {}", pdfFile.getName(), e);
             throw new RuntimeException("로컬 OpenDataLoader PDF 파싱 중 오류가 발생했습니다.", e);
         } finally {
-            // 임시 출력 디렉토리 정리
-            if (tempOutputDir != null) {
+            // 임시 폴더 모드에서만 삭제, 고정 경로 모드는 유지
+            if (!persistOutput && outputDir != null) {
                 try {
-                    Files.walk(tempOutputDir)
+                    Files.walk(outputDir)
                             .sorted(Comparator.reverseOrder())
                             .map(Path::toFile)
                             .forEach(File::delete);
@@ -231,58 +275,279 @@ class OpenDataLoaderClientService {
         }
     }
 
+    /** 확장자에 따라 PDF / HWP / HWPX 파서를 자동 선택 */
+    public OpenDataLoaderResponse parseDocument(File file) {
+        String name = file.getName().toLowerCase();
+        if (name.endsWith(".hwpx")) return parseHwpxDocument(file);
+        if (name.endsWith(".hwp"))  return parseHwpDocument(file);
+        return parsePdfDocument(file);
+    }
+
+    /** HWP 5.0 바이너리 → 텍스트 추출 후 청킹 */
+    public OpenDataLoaderResponse parseHwpDocument(File hwpFile) {
+        try {
+            kr.dogfoot.hwplib.object.HWPFile hwp =
+                    kr.dogfoot.hwplib.reader.HWPReader.fromFile(hwpFile.getAbsolutePath());
+            StringBuilder sb = new StringBuilder();
+            for (kr.dogfoot.hwplib.object.bodytext.Section section : hwp.getBodyText().getSectionList()) {
+                for (int pi = 0; pi < section.getParagraphCount(); pi++) {
+                    kr.dogfoot.hwplib.object.bodytext.paragraph.Paragraph para = section.getParagraph(pi);
+                    if (para.getText() != null) {
+                        for (kr.dogfoot.hwplib.object.bodytext.paragraph.text.HWPChar c : para.getText().getCharList()) {
+                            if (c.getType() == kr.dogfoot.hwplib.object.bodytext.paragraph.text.HWPCharType.Normal) {
+                                sb.append(((kr.dogfoot.hwplib.object.bodytext.paragraph.text.HWPCharNormal) c).getCh());
+                            }
+                        }
+                        sb.append('\n');
+                    }
+                }
+            }
+            String text = sb.toString();
+            saveExtractedText(hwpFile, text);
+            List<ParsedChunkDto> chunks = splitMarkdownIntoArticleChunks(hwpFile.getName(), text);
+            int maxPage = chunks.stream().mapToInt(ParsedChunkDto::getPageNumber).max().orElse(1);
+            log.info("[HWPLib] HWP 파싱 완료: {} ({}청크)", hwpFile.getName(), chunks.size());
+            return new OpenDataLoaderResponse(hwpFile.getName(), maxPage, chunks);
+        } catch (Exception e) {
+            log.error("[HWPLib] HWP 파싱 실패: {}", hwpFile.getName(), e);
+            throw new RuntimeException("HWP 파싱 중 오류가 발생했습니다.", e);
+        }
+    }
+
     /**
-     * 추출된 Markdown 본문을 규정집 '제N조' 단위로 분할하여 청크 리스트 생성
+     * HWPX (ZIP+XML 기반) → 텍스트 추출 후 청킹
+     * HWPX 구조: ZIP 내 Contents/section0.xml, section1.xml ...
+     * 각 섹션 XML에서 <hp:t> 텍스트 노드를 단락(<hp:p>) 단위로 수집
+     */
+    public OpenDataLoaderResponse parseHwpxDocument(File hwpxFile) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            javax.xml.parsers.DocumentBuilderFactory dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+            dbf.setNamespaceAware(true);
+            dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            javax.xml.parsers.DocumentBuilder docBuilder = dbf.newDocumentBuilder();
+
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(hwpxFile)) {
+                zip.stream()
+                   .filter(e -> e.getName().matches("Contents/section\\d+\\.xml"))
+                   .sorted(Comparator.comparing(java.util.zip.ZipEntry::getName))
+                   .forEach(entry -> {
+                       try {
+                           org.w3c.dom.Document doc = docBuilder.parse(zip.getInputStream(entry));
+                           // 단락(<p>) 단위로 순회하여 텍스트(<t>) 수집
+                           org.w3c.dom.NodeList paraNodes = doc.getElementsByTagNameNS("*", "p");
+                           for (int i = 0; i < paraNodes.getLength(); i++) {
+                               org.w3c.dom.Node para = paraNodes.item(i);
+                               org.w3c.dom.NodeList textNodes = ((org.w3c.dom.Element) para).getElementsByTagNameNS("*", "t");
+                               for (int j = 0; j < textNodes.getLength(); j++) {
+                                   sb.append(textNodes.item(j).getTextContent());
+                               }
+                               sb.append('\n');
+                           }
+                       } catch (Exception ex) {
+                           log.warn("[HWPX] 섹션 파싱 오류: {}", entry.getName(), ex);
+                       }
+                   });
+            }
+
+            String text = sb.toString();
+            saveExtractedText(hwpxFile, text);
+            List<ParsedChunkDto> chunks = splitMarkdownIntoArticleChunks(hwpxFile.getName(), text);
+            int maxPage = chunks.stream().mapToInt(ParsedChunkDto::getPageNumber).max().orElse(1);
+            log.info("[HWPX] 파싱 완료: {} ({}청크)", hwpxFile.getName(), chunks.size());
+            return new OpenDataLoaderResponse(hwpxFile.getName(), maxPage, chunks);
+        } catch (Exception e) {
+            log.error("[HWPX] 파싱 실패: {}", hwpxFile.getName(), e);
+            throw new RuntimeException("HWPX 파싱 중 오류가 발생했습니다.", e);
+        }
+    }
+
+    /** 추출 텍스트를 parseOutputDir에 UTF-8로 저장 (디버깅/재색인용) */
+    private void saveExtractedText(File srcFile, String text) {
+        if (parseOutputDir == null || parseOutputDir.isBlank()) return;
+        try {
+            Path outDir = Paths.get(parseOutputDir);
+            if (!Files.exists(outDir)) Files.createDirectories(outDir);
+            String baseName = srcFile.getName().replaceAll("(?i)\\.(hwpx?)$", "");
+            Files.writeString(outDir.resolve(baseName + ".md"), text, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.warn("HWP/HWPX 추출 텍스트 저장 실패: {}", srcFile.getName(), e);
+        }
+    }
+
+    private static final int MAX_CHUNK_CHARS = 800;
+    private static final int MIN_CHUNK_CHARS = 150;
+
+    /**
+     * Markdown 본문을 문맥/문단 기반으로 청크 분할
+     * 1단계: 제N조 패턴 (규정집)
+     * 2단계: 마크다운 헤더/섹션 기준 분할 → 800자 초과 시 문단(\n\n) 추가 분할
+     * fallback: 헤더 없으면 문단 분할만 적용
      */
     private List<ParsedChunkDto> splitMarkdownIntoArticleChunks(String fileName, String markdown) {
         List<ParsedChunkDto> result = new ArrayList<>();
-        if (markdown == null || markdown.isBlank()) {
-            return result;
+        if (markdown == null || markdown.isBlank()) return result;
+
+        // [1단계] 제N조 패턴 (규정집) — () 와 [] 모두 인식
+        Pattern articlePattern = Pattern.compile("(?m)^(?:#+\\s*)?(제\\s*\\d+\\s*조(?:의\\s*\\d+)?(?:\\s*[\\(\\[][^\\)\\]]+[\\)\\]])?)");
+        // 장(章) 제목 추적 — 조(條) 청크에 "제N장 > 제N조" 형태로 prefix
+        Pattern chapterPattern = Pattern.compile("(?m)^제\\s*\\d+\\s*장[^\n]*");
+        Matcher chapterMatcher = chapterPattern.matcher(markdown);
+        java.util.TreeMap<Integer, String> chapterMap = new java.util.TreeMap<>();
+        while (chapterMatcher.find()) {
+            chapterMap.put(chapterMatcher.start(), chapterMatcher.group().trim());
         }
 
-        // '제1조', '제24조(수의계약...)' 등 조항 패턴 기준 분할
-        Pattern articlePattern = Pattern.compile("(?m)^(?:#+\\s*)?(제\\s*\\d+\\s*조(?:의\\s*\\d+)?(?:\\s*\\([^)]+\\))?)");
-        Matcher matcher = articlePattern.matcher(markdown);
-
-        List<Integer> startIndices = new ArrayList<>();
-        List<String> titles = new ArrayList<>();
-        while (matcher.find()) {
-            startIndices.add(matcher.start());
-            titles.add(matcher.group(1).trim());
+        Matcher articleMatcher = articlePattern.matcher(markdown);
+        List<Integer> articleStarts = new ArrayList<>();
+        List<String> articleTitles = new ArrayList<>();
+        while (articleMatcher.find()) {
+            articleStarts.add(articleMatcher.start());
+            articleTitles.add(articleMatcher.group(1).trim());
+        }
+        if (!articleStarts.isEmpty()) {
+            for (int i = 0; i < articleStarts.size(); i++) {
+                int start = articleStarts.get(i);
+                int end = (i + 1 < articleStarts.size()) ? articleStarts.get(i + 1) : markdown.length();
+                String content = markdown.substring(start, end).trim();
+                // 소속 장 제목 prefix 추가
+                Map.Entry<Integer, String> chapterEntry = chapterMap.floorEntry(start);
+                String articleTitle = articleTitles.get(i);
+                if (chapterEntry != null) {
+                    articleTitle = chapterEntry.getValue() + " > " + articleTitle;
+                }
+                result.add(new ParsedChunkDto(
+                        fileName + "#C" + (i + 1),
+                        (start / 1800) + 1,
+                        articleTitle,
+                        content
+                ));
+            }
+            return mergeShortChunks(result, fileName);
         }
 
-        if (startIndices.isEmpty()) {
-            // 조항 패턴이 없는 일반 매뉴얼 문서는 800자 단위로 분할
-            int chunkSize = 800;
-            int idx = 1;
-            for (int pos = 0; pos < markdown.length(); pos += chunkSize) {
-                String slice = markdown.substring(pos, Math.min(markdown.length(), pos + chunkSize)).trim();
-                if (!slice.isEmpty()) {
+        // [2단계] 마크다운 헤더 / 섹션 패턴 기반 분할 (방법 1)
+        // # 제목 / ## 제목 / 1.제목(공백 없어도) / 가.제목(공백 없어도)
+        // PDF 추출 시 공백이 사라지는 경우(나.시스템접속 등)도 헤더로 인식
+        Pattern sectionPattern = Pattern.compile(
+                "(?m)^(#{1,4}\\s+.+|\\d+\\.\\s*.+|[가-힣]{1,2}\\.\\s*.+)"
+        );
+        Matcher sectionMatcher = sectionPattern.matcher(markdown);
+        List<Integer> sectionStarts = new ArrayList<>();
+        List<String> sectionTitles = new ArrayList<>();
+        while (sectionMatcher.find()) {
+            sectionStarts.add(sectionMatcher.start());
+            sectionTitles.add(sectionMatcher.group(1).trim());
+        }
+
+        int chunkIdx = 1;
+        if (!sectionStarts.isEmpty()) {
+            for (int i = 0; i < sectionStarts.size(); i++) {
+                int start = sectionStarts.get(i);
+                int end = (i + 1 < sectionStarts.size()) ? sectionStarts.get(i + 1) : markdown.length();
+                String sectionContent = markdown.substring(start, end).trim();
+                int estimatedPage = (start / 1800) + 1;
+
+                if (sectionContent.length() <= MAX_CHUNK_CHARS) {
                     result.add(new ParsedChunkDto(
-                            fileName + "#C" + idx,
-                            (pos / 1800) + 1,
-                            "일반 본문 섹션 " + idx,
-                            slice
+                            fileName + "#C" + chunkIdx++,
+                            estimatedPage,
+                            sectionTitles.get(i),
+                            sectionContent
                     ));
-                    idx++;
+                } else {
+                    // 섹션이 너무 크면 문단(\n\n) 기준으로 추가 분할 (방법 2)
+                    List<ParsedChunkDto> subChunks = splitByParagraph(
+                            fileName, sectionTitles.get(i), sectionContent, estimatedPage, chunkIdx
+                    );
+                    chunkIdx += subChunks.size();
+                    result.addAll(subChunks);
                 }
             }
-            return result;
+            return mergeShortChunks(result, fileName);
         }
 
-        for (int i = 0; i < startIndices.size(); i++) {
-            int start = startIndices.get(i);
-            int end = (i + 1 < startIndices.size()) ? startIndices.get(i + 1) : markdown.length();
-            String content = markdown.substring(start, end).trim();
-            int estimatedPage = (start / 1800) + 1;
+        // [fallback] 섹션 패턴도 없으면 문단 분할만 적용 (방법 2 단독)
+        result.addAll(splitByParagraph(fileName, "본문", markdown, 1, 1));
+        return mergeShortChunks(result, fileName);
+    }
+
+    /**
+     * MIN_CHUNK_CHARS 미만 청크를 다음 청크와 병합하여 너무 짧은 청크 제거
+     */
+    private List<ParsedChunkDto> mergeShortChunks(List<ParsedChunkDto> chunks, String fileName) {
+        if (chunks.size() <= 1) return chunks;
+
+        List<String> contents = new ArrayList<>();
+        List<Integer> pages = new ArrayList<>();
+        List<String> titles = new ArrayList<>();
+        for (ParsedChunkDto c : chunks) {
+            contents.add(c.getContent());
+            pages.add(c.getPageNumber());
+            titles.add(c.getArticleTitle());
+        }
+
+        List<ParsedChunkDto> result = new ArrayList<>();
+        int i = 0;
+        while (i < contents.size()) {
+            String content = contents.get(i);
+            int page = pages.get(i);
+            String title = titles.get(i);
+
+            // MIN_CHUNK_CHARS 미만이면 다음 청크와 병합
+            while (content.length() < MIN_CHUNK_CHARS && i + 1 < contents.size()) {
+                i++;
+                content = content + "\n\n" + contents.get(i);
+            }
 
             result.add(new ParsedChunkDto(
-                    fileName + "#C" + (i + 1),
-                    estimatedPage,
-                    titles.get(i),
-                    content
+                    fileName + "#C" + (result.size() + 1),
+                    page,
+                    title,
+                    content.trim()
+            ));
+            i++;
+        }
+        return result;
+    }
+
+    /**
+     * 문단(\n\n) 기준으로 텍스트를 분할하되, MAX_CHUNK_CHARS 이하가 되도록 문단을 버퍼에 누적
+     */
+    private List<ParsedChunkDto> splitByParagraph(String fileName, String sectionTitle, String text, int basePage, int startIdx) {
+        List<ParsedChunkDto> result = new ArrayList<>();
+        String[] paragraphs = text.split("\\n{2,}");
+        StringBuilder buffer = new StringBuilder();
+        int idx = startIdx;
+
+        for (String para : paragraphs) {
+            String trimmed = para.trim();
+            if (trimmed.isEmpty()) continue;
+
+            // 버퍼가 채워진 상태에서 추가 시 MAX_CHUNK_CHARS 초과하면 현재 버퍼를 먼저 저장
+            if (buffer.length() > 0 && buffer.length() + trimmed.length() + 2 > MAX_CHUNK_CHARS) {
+                result.add(new ParsedChunkDto(
+                        fileName + "#C" + idx++,
+                        basePage,
+                        sectionTitle,
+                        buffer.toString().trim()
+                ));
+                buffer.setLength(0);
+            }
+
+            if (buffer.length() > 0) buffer.append("\n\n");
+            buffer.append(trimmed);
+        }
+
+        if (buffer.length() > 0) {
+            result.add(new ParsedChunkDto(
+                    fileName + "#C" + idx,
+                    basePage,
+                    sectionTitle,
+                    buffer.toString().trim()
             ));
         }
+
         return result;
     }
 
@@ -315,30 +580,64 @@ class OpenDataLoaderClientService {
     /**
      * [HF Space API] 문서 청크(Documents) 배치 임베딩 호출 -> POST /v1/embeddings/documents
      */
+    @Value("${rag.embed.max-chunks-per-call:50}")
+    private int maxChunksPerCall;
+
     public List<float[]> getBgeM3Embeddings(List<String> documents) {
-        try {
-            HttpHeaders headers = createAuthHeaders();
-
-            Map<String, Object> body = Collections.singletonMap("documents", documents);
-            HttpEntity<Map<String, Object>> entity = new HttpEntity<>(body, headers);
-
-            ResponseEntity<HfEmbeddingResponse> response = restTemplate.postForEntity(
-                    bgeM3BaseUrl + "/v1/embeddings/documents",
-                    entity,
-                    HfEmbeddingResponse.class
-            );
-
-            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
-                return response.getBody().getData().stream()
-                        .sorted(Comparator.comparingInt(HfEmbeddingItem::getIndex))
-                        .map(HfEmbeddingItem::getEmbedding)
-                        .collect(Collectors.toList());
+        // maxChunksPerCall 초과 시 분할 호출 후 합산
+        if (documents.size() > maxChunksPerCall) {
+            List<float[]> all = new ArrayList<>();
+            for (int i = 0; i < documents.size(); i += maxChunksPerCall) {
+                List<String> sub = documents.subList(i, Math.min(i + maxChunksPerCall, documents.size()));
+                all.addAll(callEmbeddingApi(sub));
             }
-            throw new RuntimeException("HF Space Documents 임베딩 응답 오류: " + response.getStatusCode());
-        } catch (Exception e) {
-            log.error("[BGE-M3 Documents] 임베딩 생성 실패", e);
-            throw new RuntimeException("문서 임베딩 호출 중 오류가 발생했습니다.", e);
+            return all;
         }
+        return callEmbeddingApi(documents);
+    }
+
+    private List<float[]> callEmbeddingApi(List<String> documents) {
+        int totalChars = documents.stream().mapToInt(String::length).sum();
+        log.info("[BGE-M3] 임베딩 요청: {}개 텍스트, 총 {}자", documents.size(), totalChars);
+        long t0 = System.currentTimeMillis();
+
+        int maxRetries = 3;
+        long backoffMs = 15_000;
+        Exception lastEx = null;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                HttpHeaders headers = createAuthHeaders();
+                Map<String, Object> body = Collections.singletonMap("documents", documents);
+                HttpEntity<Map<String, Object>> entity = new HttpEntity<>(body, headers);
+
+                ResponseEntity<HfEmbeddingResponse> response = restTemplate.postForEntity(
+                        bgeM3BaseUrl + "/v1/embeddings/documents",
+                        entity,
+                        HfEmbeddingResponse.class
+                );
+
+                if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                    log.info("[BGE-M3] 임베딩 완료: {}ms (시도 {})", System.currentTimeMillis() - t0, attempt);
+                    return response.getBody().getData().stream()
+                            .sorted(Comparator.comparingInt(HfEmbeddingItem::getIndex))
+                            .map(HfEmbeddingItem::getEmbedding)
+                            .collect(Collectors.toList());
+                }
+                throw new RuntimeException("HF Space 응답 오류: " + response.getStatusCode());
+            } catch (Exception e) {
+                lastEx = e;
+                boolean isServerError = e.getMessage() != null && e.getMessage().contains("50");
+                if (attempt < maxRetries && isServerError) {
+                    log.warn("[BGE-M3] {}번째 시도 실패, {}ms 후 재시도...", attempt, backoffMs);
+                    try { Thread.sleep(backoffMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    backoffMs *= 2;
+                } else {
+                    break;
+                }
+            }
+        }
+        log.error("[BGE-M3 Documents] 임베딩 생성 실패 ({}회 시도)", maxRetries, lastEx);
+        throw new RuntimeException("문서 임베딩 호출 중 오류가 발생했습니다.", lastEx);
     }
 
     /**
@@ -407,8 +706,14 @@ class Lucene9HybridSearchService {
      * 특정 PDF 문서의 기존 청크를 삭제하고 최신 청크 + BGE-M3 벡터를 일괄 색인 (갱신/추가)
      */
     public synchronized void indexDocumentChunks(String fileName, List<ParsedChunkDto> chunks, List<float[]> vectors) throws IOException {
-        // 기존 동일 파일명의 인덱스 삭제 (증분 업데이트 보장)
-        indexWriter.deleteDocuments(new Term("fileName", fileName));
+        indexDocumentChunks(fileName, null, chunks, vectors);
+    }
+
+    public synchronized void indexDocumentChunks(String fileName, KindergartenPdfMeta meta, List<ParsedChunkDto> chunks, List<float[]> vectors) throws IOException {
+        // fullCode 기준 삭제 (메타 있으면 fullCode, 없으면 fileName)
+        String deleteKey = (meta != null) ? meta.getFullCode() : fileName;
+        String deleteField = (meta != null) ? "fullCode" : "fileName";
+        indexWriter.deleteDocuments(new Term(deleteField, deleteKey));
 
         for (int i = 0; i < chunks.size(); i++) {
             ParsedChunkDto chunk = chunks.get(i);
@@ -421,16 +726,27 @@ class Lucene9HybridSearchService {
             doc.add(new StoredField("pageNumber", chunk.getPageNumber()));
             doc.add(new TextField("articleTitle", chunk.getArticleTitle() != null ? chunk.getArticleTitle() : "", Field.Store.YES));
             doc.add(new TextField("content", chunk.getContent(), Field.Store.YES));
-
-            // Lucene 9.12 KnnFloatVectorField (BGE-M3 1024차원 코사인 유사도)
             doc.add(new KnnFloatVectorField("embedding", vector, VectorSimilarityFunction.COSINE));
+
+            // 유치원 메타데이터 필드 (표준 패턴 파일만)
+            if (meta != null) {
+                doc.add(new StringField("fullCode", meta.getFullCode(), Field.Store.YES));
+                doc.add(new StringField("regionCode", meta.getRegionCode() != null ? meta.getRegionCode() : "", Field.Store.YES));
+                doc.add(new StringField("region", meta.getRegion() != null ? meta.getRegion() : "", Field.Store.YES));
+                doc.add(new StringField("office", meta.getOffice() != null ? meta.getOffice() : "", Field.Store.YES));
+                doc.add(new TextField("kindergartenName", meta.getKindergartenName() != null ? meta.getKindergartenName() : "", Field.Store.YES));
+                // 필터 전용 키워드 필드 (형태소 분석 없이 정확 매칭)
+                doc.add(new StringField("kindergartenNameKw", meta.getKindergartenName() != null ? meta.getKindergartenName().toLowerCase().trim() : "", Field.Store.NO));
+                doc.add(new StoredField("year", meta.getYear()));
+                doc.add(new StoredField("version", meta.getVersion()));
+            }
 
             indexWriter.addDocument(doc);
         }
 
         indexWriter.commit();
         searcherManager.maybeRefresh();
-        log.info("[Lucene 9.12] 문서 색인 커밋 완료: {} ({}개 청크)", fileName, chunks.size());
+        log.info("[Lucene 9.12] 색인 완료: {} ({}청크, fullCode={})", fileName, chunks.size(), meta != null ? meta.getFullCode() : "N/A");
     }
 
     /**
@@ -450,6 +766,27 @@ class Lucene9HybridSearchService {
         indexWriter.commit();
         searcherManager.maybeRefresh();
         log.info("[Lucene 9.12] 관리자 청크 단건 갱신 완료: {}", chunkId);
+    }
+
+    public synchronized void deleteDocumentChunks(String fileName) throws IOException {
+        indexWriter.deleteDocuments(new Term("fileName", fileName));
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+        log.info("[Lucene 9.12] 문서 삭제 완료: {}", fileName);
+    }
+
+    public synchronized void deleteDocumentChunksByFullCode(String fullCode) throws IOException {
+        indexWriter.deleteDocuments(new Term("fullCode", fullCode));
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+        log.info("[Lucene 9.12] fullCode 기준 삭제 완료: {}", fullCode);
+    }
+
+    public synchronized void deleteAllDocuments() throws IOException {
+        indexWriter.deleteAll();
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+        log.info("[Lucene 9.12] 전체 색인 삭제 완료");
     }
 
     /**
@@ -513,6 +850,17 @@ class Lucene9HybridSearchService {
      * 하이브리드 검색 (Nori BM25 키워드 검색 + BGE-M3 KNN 벡터 검색) 후 RRF(Reciprocal Rank Fusion)로 Top-5 반환
      */
     public List<SearchResultChunk> hybridSearchTop5(String queryText, float[] queryVector) throws Exception {
+        return hybridSearch(queryText, queryVector, 3, null);
+    }
+
+    public List<SearchResultChunk> hybridSearch(String queryText, float[] queryVector, int topK) throws Exception {
+        return hybridSearch(queryText, queryVector, topK, null);
+    }
+
+    /**
+     * @param filterQuery 비null 시 BM25·KNN 모두에 FILTER 절로 적용 (유치원명/시도/교육지원청 조합 가능)
+     */
+    public List<SearchResultChunk> hybridSearch(String queryText, float[] queryVector, int topK, Query filterQuery) throws Exception {
         searcherManager.maybeRefresh();
         IndexSearcher searcher = searcherManager.acquire();
 
@@ -524,7 +872,13 @@ class Lucene9HybridSearchService {
 
             // 1) 키워드 검색 (BM25 + KoreanAnalyzer)
             QueryParser parser = new QueryParser("content", koreanAnalyzer);
-            Query bm25Query = parser.parse(QueryParser.escape(queryText));
+            Query bm25Base = parser.parse(QueryParser.escape(queryText));
+            Query bm25Query = filterQuery != null
+                    ? new BooleanQuery.Builder()
+                        .add(bm25Base, BooleanClause.Occur.MUST)
+                        .add(filterQuery, BooleanClause.Occur.FILTER)
+                        .build()
+                    : bm25Base;
             TopDocs bm25Docs = searcher.search(bm25Query, candidateK);
 
             for (int rank = 0; rank < bm25Docs.scoreDocs.length; rank++) {
@@ -537,8 +891,10 @@ class Lucene9HybridSearchService {
                 rrfScoreMap.put(chunkId, rrfScoreMap.getOrDefault(chunkId, 0.0) + score);
             }
 
-            // 2) 벡터 검색 (Lucene 9.12 KnnFloatVectorQuery)
-            KnnFloatVectorQuery knnQuery = new KnnFloatVectorQuery("embedding", queryVector, candidateK);
+            // 2) 벡터 검색 (Lucene 9.12 KnnFloatVectorQuery — filter 지원)
+            KnnFloatVectorQuery knnQuery = filterQuery != null
+                    ? new KnnFloatVectorQuery("embedding", queryVector, candidateK, filterQuery)
+                    : new KnnFloatVectorQuery("embedding", queryVector, candidateK);
             TopDocs vectorDocs = searcher.search(knnQuery, candidateK);
 
             for (int rank = 0; rank < vectorDocs.scoreDocs.length; rank++) {
@@ -551,10 +907,10 @@ class Lucene9HybridSearchService {
                 rrfScoreMap.put(chunkId, rrfScoreMap.getOrDefault(chunkId, 0.0) + score);
             }
 
-            // 3) RRF 점수 내림차순 정렬 후 Top-5 추출
+            // 3) RRF 점수 내림차순 정렬 후 topK 추출
             return rrfScoreMap.entrySet().stream()
                     .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
-                    .limit(5)
+                    .limit(topK)
                     .map(entry -> {
                         Document d = docCache.get(entry.getKey());
                         return SearchResultChunk.builder()
@@ -564,6 +920,12 @@ class Lucene9HybridSearchService {
                                 .articleTitle(d.get("articleTitle"))
                                 .content(d.get("content"))
                                 .rrfScore(entry.getValue())
+                                .fullCode(d.get("fullCode"))
+                                .region(d.get("region"))
+                                .office(d.get("office"))
+                                .kindergartenName(d.get("kindergartenName"))
+                                .year(d.get("year") != null ? d.get("year") : "")
+                                .version(d.get("version") != null ? d.get("version") : "")
                                 .build();
                     })
                     .collect(Collectors.toList());
@@ -572,6 +934,29 @@ class Lucene9HybridSearchService {
             searcherManager.release(searcher);
         }
     }
+
+    /**
+     * Nori 형태소 분석기로 쿼리에서 조사/어미를 제거하고 내용어(명사 등)만 추출.
+     * "기간이 이상이" → "기간 이상" / "기간에 이상이" → "기간 이상"
+     * 벡터 임베딩 전 적용하면 조사 차이로 인한 KNN 결과 편차를 해소.
+     */
+    public String normalizeQuery(String query) {
+        try (TokenStream ts = koreanAnalyzer.tokenStream("content", query)) {
+            CharTermAttribute charAttr = ts.addAttribute(CharTermAttribute.class);
+            ts.reset();
+            StringBuilder sb = new StringBuilder();
+            while (ts.incrementToken()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(charAttr.toString());
+            }
+            ts.end();
+            String normalized = sb.toString().trim();
+            return normalized.isEmpty() ? query : normalized;
+        } catch (Exception e) {
+            return query;
+        }
+    }
+
 }
 
 // ============================================================================
@@ -698,111 +1083,379 @@ class LuceneFaqIndexService {
 @Component
 class DailyIncrementalIndexer {
 
-    @Value("${rag.watch.folder:/data/enterprise/regulations/pdf}")
-    private String watchFolderPath;
+    @Value("${rag.manual.folder:/data/enterprise/docs/manual/pdf}")
+    private String manualFolderPath;
+
+    @Value("${rag.kinder.folder:/data/enterprise/docs/kinder/pdf}")
+    private String kinderFolderPath;
 
     @Value("${lucene.index.dir:/data/enterprise/lucene_index}")
     private String indexDirPath;
+
+    @Value("${rag.embed.batch-size:10}")
+    private int embedBatchSize;
+
+    @Value("${rag.embed.max-chunks-per-call:50}")
+    private int maxChunksPerCall;
 
     private final OpenDataLoaderClientService loaderClient;
     private final Lucene9HybridSearchService luceneService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    // 디스크(indexed_manifest.json)와 동기화되는 파일별 SHA-256 해시 레지스트리
-    private final Map<String, String> fileHashRegistry = new ConcurrentHashMap<>();
+    // 일반 문서: fileName → SHA-256
+    private final Map<String, String> manualHashRegistry = new ConcurrentHashMap<>();
+    // 유치원 규칙: fullCode → SHA-256
+    private final Map<String, String> kinderHashRegistry = new ConcurrentHashMap<>();
+
+    // F100000277_광주산수초등학교병설유치원_규칙_2026_1.pdf
+    private static final java.util.regex.Pattern KINDER_FILE_PATTERN =
+            java.util.regex.Pattern.compile("^([A-Z])(\\d+)_(.+?)_규칙_(\\d{4})_(\\d+)\\.(pdf|hwp|hwpx)$", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     public DailyIncrementalIndexer(OpenDataLoaderClientService loaderClient, Lucene9HybridSearchService luceneService) {
         this.loaderClient = loaderClient;
         this.luceneService = luceneService;
     }
 
-    /**
-     * 서버 기동 시 디스크에 저장된 색인 이력(indexed_manifest.json)을 로드하여 재파싱 방지
-     */
     @PostConstruct
     public void loadManifestOnStartup() {
-        File manifestFile = getManifestFile();
-        if (manifestFile.exists()) {
+        loadRegistry(manualHashRegistry, "manual_manifest.json");
+        loadRegistry(kinderHashRegistry, "kinder_manifest.json");
+    }
+
+    private void loadRegistry(Map<String, String> registry, String fileName) {
+        File file = Paths.get(indexDirPath, fileName).toFile();
+        if (file.exists()) {
             try {
-                Map<String, String> savedMap = objectMapper.readValue(
-                        manifestFile, new TypeReference<Map<String, String>>() {}
-                );
-                fileHashRegistry.putAll(savedMap);
-                log.info("[영속성 복원] 기존 색인 매니페스트 로드 완료 ({}건 등록됨) -> 재기동 시 재파싱 생략", fileHashRegistry.size());
+                Map<String, String> savedMap = objectMapper.readValue(file, new TypeReference<Map<String, String>>() {});
+                registry.putAll(savedMap);
+                log.info("[영속성 복원] {} 로드 완료 ({}건)", fileName, registry.size());
             } catch (IOException e) {
-                log.error("[영속성 복원] 매니페스트 파일 로드 실패: {}", manifestFile.getAbsolutePath(), e);
+                log.error("[영속성 복원] {} 로드 실패", fileName, e);
             }
-        } else {
-            log.info("[영속성 복원] 기존 매니페스트가 없습니다. 첫 스캔 시 신규 생성됩니다.");
         }
     }
 
-    private File getManifestFile() {
-        return Paths.get(indexDirPath, "indexed_manifest.json").toFile();
+    private synchronized void saveRegistry(Map<String, String> registry, String fileName) {
+        try {
+            File file = Paths.get(indexDirPath, fileName).toFile();
+            if (!file.getParentFile().exists()) file.getParentFile().mkdirs();
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(file, registry);
+        } catch (IOException e) {
+            log.error("레지스트리 저장 실패: {}", fileName, e);
+        }
     }
 
-    private synchronized void saveManifestToDisk() {
+    /** 파일명 + 폴더 구조에서 유치원 메타데이터 파싱 */
+    private KindergartenPdfMeta parseKindergartenMeta(File pdfFile, Path watchFolder) {
+        Path relativePath = watchFolder.relativize(pdfFile.toPath());
+        String fileName = pdfFile.getName();
+        int depth = relativePath.getNameCount();
+
+        // 폴더 구조: 시도/교육청/파일 (depth=3), 시도/파일 (depth=2), 파일 (depth=1)
+        String region = depth >= 3 ? relativePath.getName(depth - 3).toString() : (depth == 2 ? relativePath.getName(0).toString() : "");
+        String office = depth >= 3 ? relativePath.getName(depth - 2).toString() : "";
+
+        java.util.regex.Matcher m = KINDER_FILE_PATTERN.matcher(fileName);
+        if (m.matches()) {
+            return KindergartenPdfMeta.builder()
+                    .regionCode(m.group(1))
+                    .kindergartenCode(m.group(2))
+                    .fullCode(m.group(1) + m.group(2))
+                    .kindergartenName(m.group(3))
+                    .year(Integer.parseInt(m.group(4)))
+                    .version(Integer.parseInt(m.group(5)))
+                    .region(region)
+                    .office(office)
+                    .filePath(relativePath.toString())
+                    .standardPattern(true)
+                    .build();
+        }
+        // 패턴 미매칭 fallback
+        String fallbackKey = relativePath.toString().replace("\\", "/");
+        return KindergartenPdfMeta.builder()
+                .fullCode(fallbackKey)
+                .kindergartenName(fileName.replaceAll("(?i)\\.pdf$", ""))
+                .region(region)
+                .office(office)
+                .filePath(fallbackKey)
+                .standardPattern(false)
+                .build();
+    }
+
+    private final java.util.concurrent.atomic.AtomicBoolean reindexing = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    public boolean isReindexing() {
+        return reindexing.get();
+    }
+
+    public void reindexAll() {
+        if (!reindexing.compareAndSet(false, true)) {
+            log.warn("[재색인] 이미 진행 중 — 중복 요청 무시");
+            return;
+        }
         try {
-            File manifestFile = getManifestFile();
-            if (!manifestFile.getParentFile().exists()) {
-                manifestFile.getParentFile().mkdirs();
-            }
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(manifestFile, fileHashRegistry);
+            manualHashRegistry.clear();
+            kinderHashRegistry.clear();
+            runIncrementalIndexing();
+        } finally {
+            reindexing.set(false);
+            log.info("[재색인] 완료");
+        }
+    }
+
+    private OpenDataLoaderResponse parseWithTimeout(File file, int timeoutSeconds) {
+        java.util.concurrent.Future<OpenDataLoaderResponse> future =
+                java.util.concurrent.Executors.newSingleThreadExecutor().submit(
+                        () -> loaderClient.parseDocument(file));
+        try {
+            return future.get(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            future.cancel(true);
+            return null;
+        } catch (Exception e) {
+            throw new RuntimeException("파싱 실패: " + file.getName(), e);
+        }
+    }
+
+    @Scheduled(cron = "0 0 1 * * *")
+    public void runIncrementalIndexing() {
+        runManualIndexing();
+        runKinderIndexing();
+    }
+
+    private void runManualIndexing() {
+        log.info("=== [일반 문서 색인 시작] 경로: {} ===", manualFolderPath);
+        Path folder = Paths.get(manualFolderPath);
+        if (!java.nio.file.Files.exists(folder)) {
+            log.warn("일반 문서 폴더 없음: {}", manualFolderPath);
+            return;
+        }
+        List<File> pdfs;
+        try {
+            pdfs = Files.walk(folder)
+                    .filter(p -> { String n = p.toString().toLowerCase(); return n.endsWith(".pdf") || n.endsWith(".hwp") || n.endsWith(".hwpx"); })
+                    .map(Path::toFile)
+                    .collect(Collectors.toList());
         } catch (IOException e) {
-            log.error("색인 매니페스트 디스크 저장 실패", e);
+            log.error("일반 문서 폴더 스캔 실패", e);
+            return;
+        }
+        if (pdfs.isEmpty()) { log.info("색인할 일반 PDF 없음"); return; }
+
+        int processed = 0;
+        Set<String> currentKeys = new java.util.HashSet<>();
+        List<PendingDoc> pendingManual = new ArrayList<>();
+        int pendingManualChunks = 0;
+        for (File pdf : pdfs) {
+            String key = pdf.getName();
+            currentKeys.add(key);
+            try {
+                String currentHash = calculateSha256(pdf);
+                if (currentHash.equals(manualHashRegistry.get(key))) { continue; }
+                log.info("[일반] 변경/신규 파싱: {}", key);
+                OpenDataLoaderResponse parsed = parseWithTimeout(pdf, 60);
+                if (parsed == null) { log.warn("[일반] 파싱 타임아웃(60s) 건너뜀: {}", key); continue; }
+                List<ParsedChunkDto> chunks = parsed.getChunks();
+                if (!chunks.isEmpty()) {
+                    pendingManual.add(new PendingDoc(pdf, key, null, chunks, currentHash));
+                    pendingManualChunks += chunks.size();
+                    if (pendingManual.size() >= embedBatchSize || pendingManualChunks >= maxChunksPerCall) {
+                        processed += flushEmbedBatch(pendingManual, manualHashRegistry, "manual_manifest.json");
+                        pendingManual.clear();
+                        pendingManualChunks = 0;
+                    }
+                }
+            } catch (Exception e) {
+                log.error("[일반] 파싱 실패: {}", key, e);
+            }
+        }
+        processed += flushEmbedBatch(pendingManual, manualHashRegistry, "manual_manifest.json");
+
+        List<String> deleted = new ArrayList<>(manualHashRegistry.keySet());
+        deleted.removeAll(currentKeys);
+        for (String k : deleted) {
+            try { luceneService.deleteDocumentChunksByFullCode(k); manualHashRegistry.remove(k); log.info("[일반] 삭제: {}", k); }
+            catch (Exception e) { log.error("[일반] 삭제 실패: {}", k, e); }
+        }
+        if (!deleted.isEmpty()) saveRegistry(manualHashRegistry, "manual_manifest.json");
+        log.info("=== [일반 문서 색인 완료] 신규/갱신 {}건, 삭제 {}건 ===", processed, deleted.size());
+    }
+
+    private void runKinderIndexing() {
+        log.info("=== [유치원 색인 시작] 경로: {} ===", kinderFolderPath);
+        Path folder = Paths.get(kinderFolderPath);
+        if (!java.nio.file.Files.exists(folder)) {
+            log.warn("유치원 문서 폴더 없음: {}", kinderFolderPath);
+            return;
+        }
+        List<File> allPdfs;
+        try {
+            allPdfs = Files.walk(folder)
+                    .filter(p -> { String n = p.toString().toLowerCase(); return n.endsWith(".pdf") || n.endsWith(".hwp") || n.endsWith(".hwpx"); })
+                    .map(Path::toFile)
+                    .collect(Collectors.toList());
+        } catch (IOException e) {
+            log.error("유치원 폴더 스캔 실패", e);
+            return;
+        }
+        if (allPdfs.isEmpty()) { log.info("색인할 유치원 PDF 없음"); return; }
+
+        // fullCode별 최신 버전만 선택 (동일 버전 충돌 시 PDF > HWPX > HWP 우선)
+        Map<String, KindergartenPdfMeta> latestMetaMap = new java.util.LinkedHashMap<>();
+        Map<String, File> latestFileMap = new java.util.LinkedHashMap<>();
+        for (File docFile : allPdfs) {
+            KindergartenPdfMeta meta = parseKindergartenMeta(docFile, folder);
+            String key = meta.getFullCode();
+            KindergartenPdfMeta existing = latestMetaMap.get(key);
+            if (existing == null) {
+                latestMetaMap.put(key, meta);
+                latestFileMap.put(key, docFile);
+            } else if (meta.getVersion() > existing.getVersion()) {
+                latestMetaMap.put(key, meta);
+                latestFileMap.put(key, docFile);
+            } else if (meta.getVersion() == existing.getVersion()) {
+                File existingFile = latestFileMap.get(key);
+                int newPriority = formatPriority(docFile.getName());
+                int oldPriority = formatPriority(existingFile.getName());
+                if (newPriority > oldPriority) {
+                    log.warn("[유치원] 포맷 충돌(동일 버전 {}): {} 대신 {} 선택",
+                            meta.getVersion(), existingFile.getName(), docFile.getName());
+                    latestMetaMap.put(key, meta);
+                    latestFileMap.put(key, docFile);
+                } else if (newPriority == oldPriority) {
+                    log.warn("[유치원] 중복 파일 무시(동일 fullCode·버전·포맷): {}", docFile.getName());
+                }
+                // newPriority < oldPriority → 기존 유지, 로그만
+            }
+        }
+        log.info("전체 유치원 문서 {}개 → fullCode 기준 {}개 최신 버전 선택", allPdfs.size(), latestFileMap.size());
+
+        int processed = 0;
+        List<PendingDoc> pendingKinder = new ArrayList<>();
+        int pendingKinderChunks = 0;
+        for (Map.Entry<String, File> entry : latestFileMap.entrySet()) {
+            String fullCode = entry.getKey();
+            File pdf = entry.getValue();
+            KindergartenPdfMeta meta = latestMetaMap.get(fullCode);
+            try {
+                String currentHash = calculateSha256(pdf);
+                if (currentHash.equals(kinderHashRegistry.get(fullCode))) { continue; }
+                log.info("[유치원] 변경/신규 파싱: {} ({})", fullCode, meta.getKindergartenName());
+                OpenDataLoaderResponse parsed = parseWithTimeout(pdf, 60);
+                if (parsed == null) { log.warn("[유치원] 파싱 타임아웃(60s) 건너뜀: {}", pdf.getName()); continue; }
+                List<ParsedChunkDto> chunks = parsed.getChunks();
+                if (!chunks.isEmpty()) {
+                    pendingKinder.add(new PendingDoc(pdf, fullCode, meta, chunks, currentHash));
+                    pendingKinderChunks += chunks.size();
+                    if (pendingKinder.size() >= embedBatchSize || pendingKinderChunks >= maxChunksPerCall) {
+                        processed += flushEmbedBatch(pendingKinder, kinderHashRegistry, "kinder_manifest.json");
+                        pendingKinder.clear();
+                        pendingKinderChunks = 0;
+                    }
+                }
+            } catch (Exception e) {
+                log.error("[유치원] 파싱 실패: {}", fullCode, e);
+            }
+        }
+        processed += flushEmbedBatch(pendingKinder, kinderHashRegistry, "kinder_manifest.json");
+
+        Set<String> currentKeys = latestFileMap.keySet();
+        List<String> deleted = new ArrayList<>(kinderHashRegistry.keySet());
+        deleted.removeAll(currentKeys);
+        for (String k : deleted) {
+            try { luceneService.deleteDocumentChunksByFullCode(k); kinderHashRegistry.remove(k); log.info("[유치원] 삭제: {}", k); }
+            catch (Exception e) { log.error("[유치원] 삭제 실패: {}", k, e); }
+        }
+        if (!deleted.isEmpty()) saveRegistry(kinderHashRegistry, "kinder_manifest.json");
+        log.info("=== [유치원 색인 완료] 신규/갱신 {}건, 삭제 {}건 ===", processed, deleted.size());
+    }
+
+    // ── 멀티 파일 배치 임베딩 ────────────────────────────────────────────────
+
+    private static class PendingDoc {
+        final File file;
+        final String registryKey;      // manual: fileName, kinder: fullCode
+        final KindergartenPdfMeta meta; // null for manual docs
+        final List<ParsedChunkDto> chunks;
+        final String hash;
+        PendingDoc(File file, String registryKey, KindergartenPdfMeta meta, List<ParsedChunkDto> chunks, String hash) {
+            this.file = file; this.registryKey = registryKey; this.meta = meta;
+            this.chunks = chunks; this.hash = hash;
         }
     }
 
     /**
-     * 매일 새벽 1시 정각 실행: 변경되거나 새로 추가된 PDF만 감지하여 색인 수행
+     * 여러 파일의 청크를 한 번의 임베딩 API 호출로 처리.
+     * 실패 시 개별 처리로 fallback.
+     * @return 성공한 문서 수
      */
-    @Scheduled(cron = "0 0 1 * * *")
-    public void runIncrementalIndexing() {
-        log.info("=== [새벽 1시 자동 증분 색인 스케줄러 시작] 대상 경로: {} ===", watchFolderPath);
-        File folder = new File(watchFolderPath);
-        File[] pdfFiles = folder.listFiles((dir, name) -> name.toLowerCase().endsWith(".pdf"));
+    private int flushEmbedBatch(List<PendingDoc> batch, Map<String, String> registry, String registryFile) {
+        if (batch.isEmpty()) return 0;
 
-        if (pdfFiles == null || pdfFiles.length == 0) {
-            log.info("색인할 PDF 파일이 존재하지 않습니다.");
-            return;
+        // 모든 청크 텍스트를 하나의 리스트로 합치고 각 파일의 시작 오프셋을 기록
+        List<String> allTexts = new ArrayList<>();
+        int[] offsets = new int[batch.size() + 1];
+        for (int i = 0; i < batch.size(); i++) {
+            offsets[i] = allTexts.size();
+            batch.get(i).chunks.forEach(c -> allTexts.add(c.getContent()));
+        }
+        offsets[batch.size()] = allTexts.size();
+
+        List<float[]> allVectors;
+        try {
+            log.info("[배치 임베딩] {}개 파일 / {}개 청크 → API 1회 호출", batch.size(), allTexts.size());
+            allVectors = loaderClient.getBgeM3Embeddings(allTexts);
+        } catch (Exception e) {
+            log.warn("[배치 임베딩] 실패 — 개별 처리로 fallback: {}", e.getMessage());
+            return flushEmbedBatchFallback(batch, registry, registryFile);
         }
 
-        int processedCount = 0;
-        for (File pdf : pdfFiles) {
+        int success = 0;
+        for (int i = 0; i < batch.size(); i++) {
+            PendingDoc doc = batch.get(i);
+            List<float[]> docVectors = allVectors.subList(offsets[i], offsets[i + 1]);
             try {
-                String currentHash = calculateSha256(pdf);
-                String previousHash = fileHashRegistry.get(pdf.getName());
-
-                // 신규 파일이거나 내용이 변경된 파일만 처리 (기존 파일은 즉시 스킵)
-                if (previousHash == null || !previousHash.equals(currentHash)) {
-                    log.info("변경/신규 파일 감지: {}", pdf.getName());
-
-                    // 1) OpenDataLoader로 PDF 구조화 파싱
-                    OpenDataLoaderResponse parsed = loaderClient.parsePdfDocument(pdf);
-                    List<ParsedChunkDto> chunks = parsed.getChunks();
-
-                    if (!chunks.isEmpty()) {
-                        // 2) BGE-M3 임베딩 일괄 추출
-                        List<String> texts = chunks.stream().map(ParsedChunkDto::getContent).collect(Collectors.toList());
-                        List<float[]> vectors = loaderClient.getBgeM3Embeddings(texts);
-
-                        // 3) Lucene 9.12 인덱스에 갱신 (디스크 영구 저장)
-                        luceneService.indexDocumentChunks(pdf.getName(), chunks, vectors);
-
-                        // 4) 해시 레지스트리 갱신 및 디스크 매니페스트 즉시 저장
-                        fileHashRegistry.put(pdf.getName(), currentHash);
-                        saveManifestToDisk();
-                        processedCount++;
-                    }
-                } else {
-                    log.debug("변경 없음(색인 스킵): {}", pdf.getName());
-                }
+                luceneService.indexDocumentChunks(doc.file.getName(), doc.meta, doc.chunks, docVectors);
+                registry.put(doc.registryKey, doc.hash);
+                saveRegistry(registry, registryFile);
+                success++;
             } catch (Exception e) {
-                log.error("파일 증분 색인 실패: {}", pdf.getName(), e);
+                log.error("[배치] 색인 실패: {}", doc.registryKey, e);
             }
         }
-        log.info("=== [새벽 1시 자동 증분 색인 완료] 총 {}건 신규/갱신됨 (기존 {}건 유지) ===",
-                processedCount, fileHashRegistry.size() - processedCount);
+        return success;
+    }
+
+    private int flushEmbedBatchFallback(List<PendingDoc> batch, Map<String, String> registry, String registryFile) {
+        int success = 0;
+        for (PendingDoc doc : batch) {
+            try {
+                List<ParsedChunkDto> chunks = doc.chunks;
+                List<float[]> vectors = new ArrayList<>();
+                // 파일 1개도 청크 수가 maxChunksPerCall 초과 시 분할 호출
+                for (int i = 0; i < chunks.size(); i += maxChunksPerCall) {
+                    List<ParsedChunkDto> sub = chunks.subList(i, Math.min(i + maxChunksPerCall, chunks.size()));
+                    List<String> texts = sub.stream().map(ParsedChunkDto::getContent).collect(Collectors.toList());
+                    vectors.addAll(loaderClient.getBgeM3Embeddings(texts));
+                }
+                luceneService.indexDocumentChunks(doc.file.getName(), doc.meta, chunks, vectors);
+                registry.put(doc.registryKey, doc.hash);
+                saveRegistry(registry, registryFile);
+                success++;
+            } catch (Exception e) {
+                log.error("[배치 fallback] 색인 실패: {}", doc.registryKey, e);
+            }
+        }
+        return success;
+    }
+
+    /** PDF(3) > HWPX(2) > HWP(1) > 기타(0) */
+    private int formatPriority(String fileName) {
+        String lower = fileName.toLowerCase();
+        if (lower.endsWith(".pdf"))  return 3;
+        if (lower.endsWith(".hwpx")) return 2;
+        if (lower.endsWith(".hwp"))  return 1;
+        return 0;
     }
 
     private String calculateSha256(File file) throws Exception {
@@ -810,9 +1463,7 @@ class DailyIncrementalIndexer {
         byte[] fileBytes = Files.readAllBytes(file.toPath());
         byte[] hashBytes = digest.digest(fileBytes);
         StringBuilder sb = new StringBuilder();
-        for (byte b : hashBytes) {
-            sb.append(String.format("%02x", b));
-        }
+        for (byte b : hashBytes) sb.append(String.format("%02x", b));
         return sb.toString();
     }
 }
@@ -878,6 +1529,20 @@ class RagApiController {
     public ResponseEntity<String> triggerManualSync() {
         indexer.runIncrementalIndexing();
         return ResponseEntity.ok("폴더 스캔 및 증분 색인이 완료되었습니다.");
+    }
+
+    /**
+     * [관리자 API] 전체 강제 재색인 (해시 레지스트리 초기화 후 모든 PDF 재처리)
+     */
+    @PostMapping("/admin/reindex-all")
+    public ResponseEntity<String> triggerFullReindex() {
+        if (indexer.isReindexing()) {
+            return ResponseEntity.status(409).body("재색인이 이미 진행 중입니다. 완료 후 다시 시도해주세요.");
+        }
+        Thread t = new Thread(() -> indexer.reindexAll(), "reindex-all");
+        t.setDaemon(true);
+        t.start();
+        return ResponseEntity.accepted().body("전체 재색인을 시작했습니다. 로그에서 진행 상황을 확인하세요.");
     }
 
     /**
@@ -993,12 +1658,16 @@ class Gemma4ClientService {
      * [비동기 토큰 스트리밍] vLLM SSE 응답을 실시간 파싱하여 콜백으로 전달
      */
     public String streamAnswer(String systemPrompt, String userPrompt, Consumer<String> onTokenReceived) {
+        return streamAnswer(systemPrompt, userPrompt, 200, onTokenReceived);
+    }
+
+    public String streamAnswer(String systemPrompt, String userPrompt, int maxTokens, Consumer<String> onTokenReceived) {
         StringBuilder fullAnswer = new StringBuilder();
         try {
             Map<String, Object> payload = new HashMap<>();
             payload.put("model", modelName);
-            payload.put("temperature", 0.1); // 규정 기반 사실성 극대화를 위해 낮은 온도 설정
-            payload.put("max_tokens", 2048);
+            payload.put("temperature", 0.1);
+            payload.put("max_tokens", maxTokens);
             payload.put("stream", true);
             payload.put("messages", Arrays.asList(
                     Map.of("role", "system", "content", systemPrompt),
@@ -1102,7 +1771,10 @@ class RagAgentOrchestratorService {
             try {
                 // [Step 1] 질문 분석 및 영구 Lucene FAQ 인덱스 의미적 매칭 (Agent 01)
                 sendSseEvent(emitter, "status", "Agent 01: 질문 의도 분석 및 영구 FAQ 인덱스 매칭 중...");
-                float[] queryVector = loaderClient.getQueryEmbedding(userQuery);
+                // Nori로 조사/어미 제거 후 임베딩 → "기간이" vs "기간에" 같은 조사 차이를 흡수
+                String normalizedQuery = luceneService.normalizeQuery(userQuery);
+                log.info("[Agent] 쿼리 정규화: '{}' → '{}'", userQuery, normalizedQuery);
+                float[] queryVector = loaderClient.getQueryEmbedding(normalizedQuery);
 
                 Optional<FaqItem> matchedFaq = faqIndexService.searchSimilarFaq(queryVector, 0.94f);
                 if (matchedFaq.isPresent()) {
@@ -1126,11 +1798,42 @@ class RagAgentOrchestratorService {
                     return;
                 }
 
-                // [Step 2] Lucene 9.12 하이브리드 검색 (BM25 + BGE-M3 Vector)
-                sendSseEvent(emitter, "status", "Agent 02: 하이브리드 검색(BM25 + BGE-M3) 수행 중...");
-                List<SearchResultChunk> top5Chunks = luceneService.hybridSearchTop5(userQuery, queryVector);
+                // [Step 2] 질의 의도 감지 (상세 설명 요청 여부 + 유치원명 필터 추출)
+                boolean detailMode = isDetailQuery(userQuery);
+                int searchTopK = detailMode ? 5 : 3;
+                int maxTokens = detailMode ? 500 : 200;
+                log.info("[Agent] 질의 의도: {} (topK={}, maxTokens={})", detailMode ? "상세" : "간략", searchTopK, maxTokens);
 
-                // [Step 3] 검색 결과 충분성 평가 및 Fallback 재검색 (Agent 02 Retry)
+                // 쿼리에서 유치원명·시도교육청·교육지원청을 추출해 Lucene FILTER로 변환
+                // 유치원 무관 쿼리(매뉴얼 등)는 필터 없이 전체 색인에서 검색
+                String kinderFilter  = extractKindergartenFilter(userQuery);
+                String regionFilter  = extractRegionFilter(userQuery);
+                String officeFilter  = extractOfficeFilter(userQuery);
+
+                BooleanQuery.Builder filterBuilder = new BooleanQuery.Builder();
+                boolean hasFilter = false;
+                if (kinderFilter  != null) { filterBuilder.add(new TermQuery(new Term("kindergartenNameKw", kinderFilter)),  BooleanClause.Occur.MUST); hasFilter = true; }
+                if (regionFilter  != null) { filterBuilder.add(new TermQuery(new Term("region",  regionFilter)),             BooleanClause.Occur.MUST); hasFilter = true; }
+                if (officeFilter  != null) { filterBuilder.add(new TermQuery(new Term("office",  officeFilter)),             BooleanClause.Occur.MUST); hasFilter = true; }
+                Query combinedFilter = hasFilter ? filterBuilder.build() : null;
+
+                // 필터 토큰을 쿼리 본문에서 제거 → 순수 콘텐츠 검색어만 남김
+                String contentQuery = userQuery;
+                if (kinderFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, kinderFilter);
+                if (regionFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, regionFilter);
+                if (officeFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, officeFilter);
+                contentQuery = contentQuery.trim();
+                if (contentQuery.length() < 2) contentQuery = userQuery; // 필터만 있는 경우 원본 사용
+
+                if (hasFilter) log.info("[Agent] 범위 필터: 유치원={} 시도={} 교육지원청={} → contentQuery='{}'",
+                        kinderFilter, regionFilter, officeFilter, contentQuery);
+                String searchQuery = contentQuery;
+
+                // [Step 3] Lucene 9.12 하이브리드 검색 (BM25 + BGE-M3 Vector)
+                sendSseEvent(emitter, "status", "Agent 02: 하이브리드 검색(BM25 + BGE-M3) 수행 중...");
+                List<SearchResultChunk> top5Chunks = luceneService.hybridSearch(searchQuery, queryVector, searchTopK, combinedFilter);
+
+                // [Step 4] 검색 결과 충분성 평가 및 Fallback 재검색 (Agent 02 Retry)
                 boolean isSufficient = !top5Chunks.isEmpty() && top5Chunks.get(0).getRrfScore() >= SUFFICIENCY_THRESHOLD;
                 if (!isSufficient) {
                     sendSseEvent(emitter, "status", "Agent 02 (Fallback): 검색 충분성 미달 -> 교육 매뉴얼 표준 용어로 쿼리 확장 재검색 중...");
@@ -1138,7 +1841,7 @@ class RagAgentOrchestratorService {
                     log.info("[Agent Fallback] 원본 질의: '{}' -> 확장 질의: '{}'", userQuery, expandedQuery);
 
                     float[] expandedVector = loaderClient.getQueryEmbedding(expandedQuery);
-                    List<SearchResultChunk> retryChunks = luceneService.hybridSearchTop5(expandedQuery, expandedVector);
+                    List<SearchResultChunk> retryChunks = luceneService.hybridSearch(expandedQuery, expandedVector, searchTopK);
                     if (!retryChunks.isEmpty()) {
                         top5Chunks = retryChunks;
                     }
@@ -1156,15 +1859,15 @@ class RagAgentOrchestratorService {
                     return;
                 }
 
-                // 클라이언트에 Top-5 근거 문서 목록 먼저 전송 (우측 카드 즉시 렌더링용)
+                // 클라이언트에 근거 문서 목록 먼저 전송 (우측 카드 즉시 렌더링용)
                 sendSseEvent(emitter, "sources", top5Chunks);
 
-                // [Step 4] Top-5 근거 기반 Gemma4 31B 실시간 스트리밍 답변 생성
-                sendSseEvent(emitter, "status", "Gemma4 31B: Top-5 근거 문서 기반 답변 스트리밍 생성 중...");
-                String systemPrompt = buildStrictGroundedSystemPrompt();
+                // [Step 5] 근거 기반 Gemma4 31B 실시간 스트리밍 답변 생성
+                sendSseEvent(emitter, "status", "Gemma4 31B: 근거 문서 기반 답변 스트리밍 생성 중...");
+                String systemPrompt = detailMode ? buildDetailGroundedSystemPrompt() : buildStrictGroundedSystemPrompt();
                 String userPrompt = buildContextUserPrompt(userQuery, top5Chunks);
 
-                String generatedAnswer = gemma4Service.streamAnswer(systemPrompt, userPrompt, token -> {
+                String generatedAnswer = gemma4Service.streamAnswer(systemPrompt, userPrompt, maxTokens, token -> {
                     sendSseEvent(emitter, "token", token);
                 });
 
@@ -1226,24 +1929,77 @@ class RagAgentOrchestratorService {
         }
     }
 
+    private static final java.util.regex.Pattern DETAIL_QUERY_PATTERN = java.util.regex.Pattern.compile(
+        "자세하게|자세히|상세하게|상세히|상세 설명|자세한|설명해|설명 해|어떤 내용|무슨 내용|모두 설명|전부 설명|다 설명|항목.*설명|구체적으로|기능.*설명|내용.*알려"
+    );
+
+    private boolean isDetailQuery(String query) {
+        return DETAIL_QUERY_PATTERN.matcher(query).find();
+    }
+
+    // ── 쿼리 범위 필터 추출 ──────────────────────────────────────────────────
+
+    /** "바다의별유치원", "꿈나무유치원(동부)" 등 유치원명 추출 */
+    private static final java.util.regex.Pattern KINDER_NAME_IN_QUERY =
+        java.util.regex.Pattern.compile("[가-힣A-Za-z0-9()（）]+(?:병설)?유치원");
+
+    private String extractKindergartenFilter(String query) {
+        java.util.regex.Matcher m = KINDER_NAME_IN_QUERY.matcher(query);
+        return m.find() ? m.group().toLowerCase().trim() : null;
+    }
+
+    /** "대전광역시교육청", "세종특별자치시교육청", "서울특별시교육청" 등 시도교육청 추출 */
+    private static final java.util.regex.Pattern REGION_IN_QUERY =
+        java.util.regex.Pattern.compile("[가-힣]+(특별시|광역시|특별자치시|특별자치도|도)교육청");
+
+    private String extractRegionFilter(String query) {
+        java.util.regex.Matcher m = REGION_IN_QUERY.matcher(query);
+        return m.find() ? m.group() : null;
+    }
+
+    /** "동부교육지원청", "서부교육지원청" 등 교육지원청(office) 추출 */
+    private static final java.util.regex.Pattern OFFICE_IN_QUERY =
+        java.util.regex.Pattern.compile("[가-힣]+교육지원청");
+
+    private String extractOfficeFilter(String query) {
+        java.util.regex.Matcher m = OFFICE_IN_QUERY.matcher(query);
+        return m.find() ? m.group() : null;
+    }
+
+    /** 필터 토큰을 쿼리 본문에서 대소문자 무관하게 제거 */
+    private String removeCaseInsensitive(String text, String token) {
+        return text.replaceFirst("(?i)" + java.util.regex.Pattern.quote(token), "").trim();
+    }
+
     private String buildStrictGroundedSystemPrompt() {
-        return "당신은 교육 및 학습 관리 플랫폼(edmgr.kr)의 전문 교육 컨설턴트이자 매뉴얼 안내 AI 어시스턴트입니다.\n" +
-               "사용자에게 교육 현황 정보를 정확히 제공하고, 제공된 매뉴얼 문서를 바탕으로 질문 의도에 맞게 알기 쉽게 설명하세요.\n" +
-               "다음 규칙을 엄격히 준수하여 답변하세요:\n" +
-               "1. 반드시 제공된 [참고 매뉴얼 Top-5]의 내용만을 근거로 답변하고, 문서에 없는 현황 수치나 기능을 추측하여 지어내지 마세요.\n" +
-               "2. 답변 문장 끝이나 핵심 현황·절차 설명 옆에 반드시 출처 번호를 [근거 1], [근거 2] 형태로 표기하세요.\n" +
-               "3. 교육 담당자 및 학습자가 바로 이해하고 따라 할 수 있도록 항목별로 구조화(글머리 기호, 단계별 번호, 굵은 글씨 활용)하여 친절하고 명확한 한국어로 작성하세요.";
+        return "당신은 교육데이터플랫폼(edmgr.kr) 매뉴얼 안내 AI입니다.\n" +
+               "다음 규칙을 반드시 준수하세요:\n" +
+               "1. 공백 포함 180~260자 이내, 2~3문장으로만 답변하세요. 절대 초과하지 마세요.\n" +
+               "2. 불릿 포인트, 번호 목록, 인사말, '안내해 드리겠습니다' 등 서론을 쓰지 마세요.\n" +
+               "3. 핵심 경로·절차·필수 조건만 간결하게 요약하세요.\n" +
+               "4. 근거 문서에 없는 내용은 절대 추측하거나 추가하지 마세요.\n" +
+               "5. 출처는 답변 맨 끝에 한 번만 표기하세요. 예: [근거 1, 근거 2]";
+    }
+
+    private String buildDetailGroundedSystemPrompt() {
+        return "당신은 교육데이터플랫폼(edmgr.kr) 매뉴얼 안내 AI입니다.\n" +
+               "사용자가 상세 설명을 요청했습니다. 다음 규칙을 반드시 준수하세요:\n" +
+               "1. 근거 문서에 있는 항목과 내용을 빠짐없이 설명하세요. 500자 이내로 작성하세요.\n" +
+               "2. 항목이 여러 개이면 번호 목록(1. 2. 3.)으로 나열하세요.\n" +
+               "3. 인사말, '안내해 드리겠습니다' 등 서론을 쓰지 마세요.\n" +
+               "4. 근거 문서에 없는 내용은 절대 추측하거나 추가하지 마세요.\n" +
+               "5. 출처는 답변 맨 끝에 한 번만 표기하세요. 예: [근거 1, 근거 2]";
     }
 
     private String buildContextUserPrompt(String query, List<SearchResultChunk> chunks) {
         StringBuilder sb = new StringBuilder();
-        sb.append("[참고 매뉴얼 Top-5]\n");
+        sb.append("[참고 매뉴얼]\n");
         for (int i = 0; i < chunks.size(); i++) {
             SearchResultChunk c = chunks.get(i);
-            sb.append(String.format("[근거 %d] 문서명: %s | 페이지: %dp | 항목: %s\n내용: %s\n\n",
-                    i + 1, c.getFileName(), c.getPageNumber(), c.getArticleTitle(), c.getContent()));
+            sb.append(String.format("[근거 %d] %s\n%s\n\n",
+                    i + 1, c.getArticleTitle(), c.getContent()));
         }
-        sb.append("[사용자 질문]\n").append(query);
+        sb.append("[질문] ").append(query);
         return sb.toString();
     }
 

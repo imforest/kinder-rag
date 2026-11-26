@@ -75,7 +75,7 @@
                 <span class="card-meta">파일명 클릭 시 원문 대조</span>
             </div>
             <div id="top5Container" class="sources-panel">
-                <div class="empty-box">검색된 근거 문서 청크가 이곳에 표시됩니ë¤.</div>
+                <div class="empty-box">검색된 근거 문서 청크가 이곳에 표시됩니다.</div>
             </div>
         </div>
     </div>

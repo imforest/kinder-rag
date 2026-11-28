@@ -1,0 +1,1 @@
+- [2026-11-26 22:10] fix answer_relevancy nan: replaced HuggingFaceInferenceAPIEmbeddings (DNS unresolvable) with BgeM3SpaceEmbeddings custom class calling /v1/embeddings/query on imforest-keris-bgem3.hf.space — RAGAS now returns faithfulness=0.88, answer_relevancy=0.72, context_recall=0.97, context_precision=0.87

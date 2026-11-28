@@ -17,6 +17,7 @@ import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.search.*;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.opendataloader.pdf.api.Config;
 import org.opendataloader.pdf.api.OpenDataLoaderPDF;
 import org.springframework.beans.factory.annotation.Value;
@@ -957,6 +958,28 @@ class Lucene9HybridSearchService {
         }
     }
 
+    /** Lucene 인덱스에서 특정 keyword 필드의 고유값 전체 반환 (사전 구축용) */
+    public Set<String> getAllUniqueFieldValues(String fieldName) throws IOException {
+        Set<String> values = new LinkedHashSet<>();
+        searcherManager.maybeRefresh();
+        IndexSearcher searcher = searcherManager.acquire();
+        try {
+            for (LeafReaderContext ctx : searcher.getIndexReader().leaves()) {
+                Terms terms = ctx.reader().terms(fieldName);
+                if (terms == null) continue;
+                TermsEnum te = terms.iterator();
+                BytesRef term;
+                while ((term = te.next()) != null) {
+                    String v = term.utf8ToString();
+                    if (!v.isBlank()) values.add(v);
+                }
+            }
+        } finally {
+            searcherManager.release(searcher);
+        }
+        return values;
+    }
+
 }
 
 // ============================================================================
@@ -1194,8 +1217,6 @@ class DailyIncrementalIndexer {
             return;
         }
         try {
-            manualHashRegistry.clear();
-            kinderHashRegistry.clear();
             runIncrementalIndexing();
         } finally {
             reindexing.set(false);
@@ -1468,6 +1489,7 @@ class DailyIncrementalIndexer {
     }
 }
 
+@Slf4j
 @RestController
 @RequestMapping("/api/rag")
 class RagApiController {
@@ -1476,15 +1498,21 @@ class RagApiController {
     private final Lucene9HybridSearchService luceneService;
     private final LuceneFaqIndexService faqIndexService;
     private final DailyIncrementalIndexer indexer;
+    private final RagAgentOrchestratorService ragAgentService;
+    private final Gemma4ClientService gemma4Service;
 
     public RagApiController(OpenDataLoaderClientService loaderClient,
                             Lucene9HybridSearchService luceneService,
                             LuceneFaqIndexService faqIndexService,
-                            DailyIncrementalIndexer indexer) {
+                            DailyIncrementalIndexer indexer,
+                            RagAgentOrchestratorService ragAgentService,
+                            Gemma4ClientService gemma4Service) {
         this.loaderClient = loaderClient;
         this.luceneService = luceneService;
         this.faqIndexService = faqIndexService;
         this.indexer = indexer;
+        this.ragAgentService = ragAgentService;
+        this.gemma4Service = gemma4Service;
     }
 
     /**
@@ -1539,10 +1567,78 @@ class RagApiController {
         if (indexer.isReindexing()) {
             return ResponseEntity.status(409).body("재색인이 이미 진행 중입니다. 완료 후 다시 시도해주세요.");
         }
-        Thread t = new Thread(() -> indexer.reindexAll(), "reindex-all");
+        Thread t = new Thread(() -> {
+            indexer.reindexAll();
+            ragAgentService.loadKinderNameDictPub(); // 재색인 완료 후 유치원명 사전 갱신
+        }, "reindex-all");
         t.setDaemon(true);
         t.start();
         return ResponseEntity.accepted().body("전체 재색인을 시작했습니다. 로그에서 진행 상황을 확인하세요.");
+    }
+
+    /**
+     * [평가 API] RAGAS 평가용 동기 RAG 실행 엔드포인트
+     */
+    @PostMapping("/admin/eval")
+    public ResponseEntity<Map<String, Object>> evalQuery(@RequestBody Map<String, String> req) {
+        String query = req.get("query");
+        if (query == null || query.isBlank()) {
+            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "query 필드가 필요합니다."));
+        }
+        try {
+            String normalizedQuery = luceneService.normalizeQuery(query);
+            float[] queryVector = loaderClient.getQueryEmbedding(normalizedQuery);
+
+            String kinderFilter = ragAgentService.extractKindergartenFilterPub(query);
+            String regionFilter = ragAgentService.extractRegionFilterPub(query);
+            String officeFilter = ragAgentService.extractOfficeFilterPub(query);
+
+            BooleanQuery.Builder fb = new BooleanQuery.Builder();
+            boolean hasFilter = false;
+            if (kinderFilter != null) { fb.add(new TermQuery(new Term("kindergartenNameKw", kinderFilter)), BooleanClause.Occur.MUST); hasFilter = true; }
+            if (regionFilter  != null) { fb.add(new TermQuery(new Term("region",  regionFilter)),             BooleanClause.Occur.MUST); hasFilter = true; }
+            if (officeFilter  != null) { fb.add(new TermQuery(new Term("office",  officeFilter)),             BooleanClause.Occur.MUST); hasFilter = true; }
+            Query combinedFilter = hasFilter ? fb.build() : null;
+
+            String contentQuery = query;
+            if (kinderFilter != null) contentQuery = ragAgentService.removeKinderNamePub(contentQuery, kinderFilter);
+            if (regionFilter  != null) contentQuery = contentQuery.replaceFirst("(?i)" + java.util.regex.Pattern.quote(regionFilter),  "").trim();
+            if (officeFilter  != null) contentQuery = contentQuery.replaceFirst("(?i)" + java.util.regex.Pattern.quote(officeFilter),   "").trim();
+            if (contentQuery.length() < 2) contentQuery = query;
+
+            List<SearchResultChunk> chunks = luceneService.hybridSearch(contentQuery, queryVector, 5, combinedFilter);
+            if (chunks.isEmpty()) {
+                Map<String, Object> empty = new LinkedHashMap<>();
+                empty.put("answer", "관련 문서를 찾을 수 없습니다.");
+                empty.put("contexts", Collections.emptyList());
+                empty.put("retrievedCount", 0);
+                return ResponseEntity.ok(empty);
+            }
+
+            String systemPrompt = ragAgentService.buildStrictGroundedSystemPromptPub();
+            String userPrompt   = ragAgentService.buildContextUserPromptPub(query, chunks);
+            String answer = gemma4Service.generateSync(systemPrompt, userPrompt, 0.1);
+
+            List<Map<String, Object>> ctxList = chunks.stream().map(c -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("content",      c.getContent());
+                m.put("fileName",     c.getFileName());
+                m.put("pageNumber",   c.getPageNumber());
+                m.put("articleTitle", c.getArticleTitle());
+                m.put("rrfScore",     c.getRrfScore());
+                return m;
+            }).collect(Collectors.toList());
+
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("query",          query);
+            result.put("answer",         answer);
+            result.put("contexts",       ctxList);
+            result.put("retrievedCount", chunks.size());
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("[eval] 오류: {}", query, e);
+            return ResponseEntity.internalServerError().body(Collections.singletonMap("error", e.getMessage()));
+        }
     }
 
     /**
@@ -1730,6 +1826,10 @@ class RagAgentOrchestratorService {
     // RRF 점수 기준 충분성 판단 임계치
     private static final double SUFFICIENCY_THRESHOLD = 0.025;
 
+    // 색인된 유치원명 사전 (기동 시 로드, 재색인 후 갱신)
+    // 긴 이름 우선 매칭을 위해 길이 내림차순 정렬
+    private volatile List<String> kinderNameDict = Collections.emptyList();
+
     public RagAgentOrchestratorService(OpenDataLoaderClientService loaderClient,
                                        Lucene9HybridSearchService luceneService,
                                        LuceneFaqIndexService faqIndexService,
@@ -1740,8 +1840,27 @@ class RagAgentOrchestratorService {
         this.gemma4Service = gemma4Service;
     }
 
+    /** 유치원명 사전을 Lucene 인덱스에서 로드 (기동 시 + 재색인 완료 후 호출) */
+    public void loadKinderNameDict() {
+        try {
+            Set<String> names = luceneService.getAllUniqueFieldValues("kindergartenNameKw");
+            List<String> sorted = new ArrayList<>(names);
+            sorted.sort((a, b) -> b.length() - a.length()); // 긴 이름 우선
+            kinderNameDict = sorted;
+            log.info("[사전] 유치원명 {}개 로드 완료", sorted.size());
+        } catch (Exception e) {
+            log.warn("[사전] 유치원명 로드 실패 — 정규식 fallback 사용: {}", e.getMessage());
+        }
+    }
+
+    /** 비교용 정규화: 공백 제거, 전각괄호 반각 변환, 소문자 */
+    private static String normalizeForMatch(String s) {
+        return s.replace(" ", "").replace("（", "(").replace("）", ")").toLowerCase();
+    }
+
     @PostConstruct
     public void initDefaultFaqs() {
+        loadKinderNameDict();
         try {
             // 디스크 FAQ 인덱스가 비어 있을 때만 최초 1회 샘플 FAQ 적재 (재기동 시 기존 데이터 보존)
             if (faqIndexService.getFaqCount() == 0) {
@@ -1819,11 +1938,11 @@ class RagAgentOrchestratorService {
 
                 // 필터 토큰을 쿼리 본문에서 제거 → 순수 콘텐츠 검색어만 남김
                 String contentQuery = userQuery;
-                if (kinderFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, kinderFilter);
+                if (kinderFilter != null) contentQuery = removeKinderName(contentQuery, kinderFilter);
                 if (regionFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, regionFilter);
                 if (officeFilter  != null) contentQuery = removeCaseInsensitive(contentQuery, officeFilter);
                 contentQuery = contentQuery.trim();
-                if (contentQuery.length() < 2) contentQuery = userQuery; // 필터만 있는 경우 원본 사용
+                if (contentQuery.length() < 2) contentQuery = userQuery;
 
                 if (hasFilter) log.info("[Agent] 범위 필터: 유치원={} 시도={} 교육지원청={} → contentQuery='{}'",
                         kinderFilter, regionFilter, officeFilter, contentQuery);
@@ -1939,13 +2058,61 @@ class RagAgentOrchestratorService {
 
     // ── 쿼리 범위 필터 추출 ──────────────────────────────────────────────────
 
-    /** "바다의별유치원", "꿈나무유치원(동부)" 등 유치원명 추출 */
+    /** 정규식 fallback용 (사전에서 못 찾은 경우에만 사용) */
     private static final java.util.regex.Pattern KINDER_NAME_IN_QUERY =
-        java.util.regex.Pattern.compile("[가-힣A-Za-z0-9()（）]+(?:병설)?유치원");
+        java.util.regex.Pattern.compile("[가-힣A-Za-z0-9()（）]+(?:병설)?유치원(?:[（(][가-힣A-Za-z0-9]+[）)])?");
+
+    // eval 엔드포인트용 public 위임 메서드
+    public String extractKindergartenFilterPub(String q) { return extractKindergartenFilter(q); }
+    public String extractRegionFilterPub(String q)       { return extractRegionFilter(q); }
+    public String extractOfficeFilterPub(String q)       { return extractOfficeFilter(q); }
+    public String buildStrictGroundedSystemPromptPub()   { return buildStrictGroundedSystemPrompt(); }
+    public String buildContextUserPromptPub(String q, List<SearchResultChunk> chunks) { return buildContextUserPrompt(q, chunks); }
+    public void loadKinderNameDictPub()                  { loadKinderNameDict(); }
+    /** 질의에서 유치원명 부분을 제거 (필터 추출 후 BM25 검색어 정제용) */
+    public String removeKinderNamePub(String q, String kinderFilter) { return removeKinderName(q, kinderFilter); }
+
+    private String removeKinderName(String q, String kinderFilter) {
+        String after = q.replaceFirst("(?i)" + java.util.regex.Pattern.quote(kinderFilter), "").trim();
+        if (after.length() == q.length()) after = KINDER_NAME_IN_QUERY.matcher(q).replaceFirst("").trim();
+        return after.length() < 2 ? q : after;
+    }
 
     private String extractKindergartenFilter(String query) {
+        String normQuery = normalizeForMatch(query);
+
+        // 1단계: 색인 사전 매칭 (공백·괄호 정규화 후 부분 문자열 검색)
+        for (String name : kinderNameDict) {
+            if (normQuery.contains(normalizeForMatch(name))) {
+                return name; // 원본 그대로 반환 (TermQuery에서 exact match)
+            }
+        }
+
+        // 2단계: 정규식으로 후보 추출 후 사전 prefix 매칭
+        // "꿈나무유치원" 처럼 지점 괄호를 생략한 질의에 대응
         java.util.regex.Matcher m = KINDER_NAME_IN_QUERY.matcher(query);
-        return m.find() ? m.group().toLowerCase().trim() : null;
+        if (!m.find()) {
+            return null;
+        }
+        String candidate = m.group();
+        String normCandidate = normalizeForMatch(candidate);
+
+        List<String> prefixMatches = new ArrayList<>();
+        for (String name : kinderNameDict) {
+            if (normalizeForMatch(name).startsWith(normCandidate)) {
+                prefixMatches.add(name);
+            }
+        }
+        if (prefixMatches.size() == 1) {
+            log.debug("[필터] prefix 단일 매칭 '{}' → '{}'", candidate, prefixMatches.get(0));
+            return prefixMatches.get(0);
+        }
+        if (prefixMatches.size() > 1) {
+            log.debug("[필터] '{}' — 복수 후보 {} — 필터 미적용", candidate, prefixMatches);
+            return null;
+        }
+        log.debug("[필터] 사전 미등록 유치원명 '{}' — 필터 미적용", candidate);
+        return null;
     }
 
     /** "대전광역시교육청", "세종특별자치시교육청", "서울특별시교육청" 등 시도교육청 추출 */

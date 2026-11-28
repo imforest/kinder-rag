@@ -281,17 +281,18 @@ padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700;
 margin-top: 18px; background: #F8FAFC; border: 1px solid #E2E8F0;
 border-radius: 12px; padding: 14px 16px; font-size: 12.5px; color: var(--text-sub);
 }
-.chunk-list { display: flex; flex-direction: column; gap: 16px; max-height: 680px; overflow-y: auto; }
-.chunk-item { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px; }
+.chunk-list { display: flex; flex-direction: column; gap: 16px; max-height: 680px; overflow-y: auto; overflow-x: hidden; padding-right: 8px; }
+.chunk-item { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 16px; flex-shrink: 0; }
 .chunk-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .chunk-id-tag {
 font-family: monospace; font-size: 12px; font-weight: 700;
 background: #FFFFFF; border: 1px solid #CBD5E1; padding: 3px 10px; border-radius: 8px;
 }
 .chunk-textarea {
-width: 100%; background: #FFFFFF; border: 1.5px solid #CBD5E1;
+width: 100%; box-sizing: border-box; background: #FFFFFF; border: 1.5px solid #CBD5E1;
 border-radius: 10px; padding: 12px; font-size: 13px; font-family: inherit;
 line-height: 1.65; resize: vertical; outline: none;
+field-sizing: content; min-height: 110px;
 }
 .chunk-textarea:focus { border-color: var(--brand-blue); }
 .chunk-footer { margin-top: 10px; display: flex; justify-content: flex-end; }

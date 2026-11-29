@@ -99,6 +99,7 @@ class ParsedChunkDto {
     private String articleTitle;
     @JsonProperty("content")
     private String content;
+    private String sourceFile; // 첨부파일 원본명 (BBS 첨부에만 세팅)
 }
 
 @Data
@@ -147,6 +148,11 @@ class SearchResultChunk {
     private String kindergartenName;
     private String year;
     private String version;
+    // 게시판 메타데이터
+    private String sourceType;  // "db_bbs" | null
+    private String bbsId;
+    private String docId;
+    private String sourceFile;  // 첨부파일 원본명 (BBS 첨부에만 세팅)
 }
 
 @Data
@@ -281,6 +287,15 @@ class OpenDataLoaderClientService {
         String name = file.getName().toLowerCase();
         if (name.endsWith(".hwpx")) return parseHwpxDocument(file);
         if (name.endsWith(".hwp"))  return parseHwpDocument(file);
+        return parsePdfDocument(file);
+    }
+
+    public OpenDataLoaderResponse parseDocument(File file, String extHint) {
+        if (extHint != null) {
+            String ext = extHint.toLowerCase().replaceAll("^\\.", "");
+            if (ext.equals("hwpx")) return parseHwpxDocument(file);
+            if (ext.equals("hwp"))  return parseHwpDocument(file);
+        }
         return parsePdfDocument(file);
     }
 
@@ -421,7 +436,8 @@ class OpenDataLoaderClientService {
                         fileName + "#C" + (i + 1),
                         (start / 1800) + 1,
                         articleTitle,
-                        content
+                        content,
+                        null
                 ));
             }
             return mergeShortChunks(result, fileName);
@@ -454,7 +470,8 @@ class OpenDataLoaderClientService {
                             fileName + "#C" + chunkIdx++,
                             estimatedPage,
                             sectionTitles.get(i),
-                            sectionContent
+                            sectionContent,
+                            null
                     ));
                 } else {
                     // 섹션이 너무 크면 문단(\n\n) 기준으로 추가 분할 (방법 2)
@@ -505,7 +522,8 @@ class OpenDataLoaderClientService {
                     fileName + "#C" + (result.size() + 1),
                     page,
                     title,
-                    content.trim()
+                    content.trim(),
+                    null
             ));
             i++;
         }
@@ -531,7 +549,8 @@ class OpenDataLoaderClientService {
                         fileName + "#C" + idx++,
                         basePage,
                         sectionTitle,
-                        buffer.toString().trim()
+                        buffer.toString().trim(),
+                        null
                 ));
                 buffer.setLength(0);
             }
@@ -545,7 +564,8 @@ class OpenDataLoaderClientService {
                     fileName + "#C" + idx,
                     basePage,
                     sectionTitle,
-                    buffer.toString().trim()
+                    buffer.toString().trim(),
+                    null
             ));
         }
 
@@ -790,6 +810,57 @@ class Lucene9HybridSearchService {
         log.info("[Lucene 9.12] 전체 색인 삭제 완료");
     }
 
+    /** 파일 기반 청크 삭제 (sourceType=db_bbs 제외) — reindex-all 전처리용. PDF/HWP/HWPX 모두 동일하게 저장되므로 sourceType 필드 유무로만 구분. */
+    public synchronized void deleteNonBbsDocuments() throws IOException {
+        Query bbsQuery = new TermQuery(new Term("sourceType", "db_bbs"));
+        Query allQuery = new org.apache.lucene.search.MatchAllDocsQuery();
+        Query nonBbsQuery = new BooleanQuery.Builder()
+                .add(allQuery, BooleanClause.Occur.MUST)
+                .add(bbsQuery, BooleanClause.Occur.MUST_NOT)
+                .build();
+        indexWriter.deleteDocuments(nonBbsQuery);
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+        log.info("[Lucene] PDF/HWP 청크 삭제 완료 (BBS 청크 유지)");
+    }
+
+    /** 게시판 게시물 단위 삭제 — docId = BBS_ID_PST_ORNO */
+    public synchronized void deleteByDocId(String docId) throws IOException {
+        indexWriter.deleteDocuments(new Term("docId", docId));
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+    }
+
+    /** 게시판 색인용 청크 추가 */
+    public synchronized void indexBbsChunks(String docId, String bbsId, String title,
+            List<ParsedChunkDto> chunks, List<float[]> vectors) throws IOException {
+        indexWriter.deleteDocuments(new Term("docId", docId));
+        for (int i = 0; i < chunks.size(); i++) {
+            ParsedChunkDto chunk = chunks.get(i);
+            boolean isAttach = chunk.getSourceFile() != null && !chunk.getSourceFile().isBlank();
+            Document doc = new Document();
+            doc.add(new StringField("docId",        docId,              Field.Store.YES));
+            doc.add(new StringField("chunkId",      chunk.getChunkId(), Field.Store.YES));
+            // 첨부파일 청크는 fileName = 원본 파일명, 본문 청크는 게시글 제목
+            doc.add(new StringField("fileName",     isAttach ? chunk.getSourceFile() : title, Field.Store.YES));
+            doc.add(new StringField("sourceType",   "db_bbs",           Field.Store.YES));
+            doc.add(new StringField("bbsId",        bbsId,              Field.Store.YES));
+            doc.add(new IntPoint(   "pageNumber",   chunk.getPageNumber()));
+            doc.add(new StoredField("pageNumber",   chunk.getPageNumber()));
+            String chunkTitle = (chunk.getArticleTitle() != null && !chunk.getArticleTitle().isBlank())
+                    ? chunk.getArticleTitle() : title;
+            doc.add(new TextField(  "articleTitle", chunkTitle,         Field.Store.YES));
+            doc.add(new TextField(  "content",      chunk.getContent(), Field.Store.YES));
+            if (isAttach) {
+                doc.add(new StringField("sourceFile", chunk.getSourceFile(), Field.Store.YES));
+            }
+            doc.add(new KnnFloatVectorField("embedding", vectors.get(i), VectorSimilarityFunction.COSINE));
+            indexWriter.addDocument(doc);
+        }
+        indexWriter.commit();
+        searcherManager.maybeRefresh();
+    }
+
     /**
      * [관리자용] 현재 Lucene 인덱스에 저장된 문서별 통계(파일명, 총 청크 수) 조회
      */
@@ -801,6 +872,7 @@ class Lucene9HybridSearchService {
             IndexReader reader = searcher.getIndexReader();
             for (int i = 0; i < reader.maxDoc(); i++) {
                 Document doc = reader.document(i);
+                if ("db_bbs".equals(doc.get("sourceType"))) continue;  // BBS 청크 제외
                 String fileName = doc.get("fileName");
                 if (fileName != null) {
                     docCountMap.put(fileName, docCountMap.getOrDefault(fileName, 0) + 1);
@@ -842,6 +914,31 @@ class Lucene9HybridSearchService {
             chunks.sort(Comparator.comparingInt(SearchResultChunk::getPageNumber)
                     .thenComparing(SearchResultChunk::getChunkId));
             return chunks;
+        } finally {
+            searcherManager.release(searcher);
+        }
+    }
+
+    public List<Map<String, Object>> getChunksByDocId(String docId) throws IOException {
+        searcherManager.maybeRefresh();
+        IndexSearcher searcher = searcherManager.acquire();
+        try {
+            Query query = new TermQuery(new Term("docId", docId));
+            TopDocs topDocs = searcher.search(query, 500);
+            List<Map<String, Object>> list = new ArrayList<>();
+            for (ScoreDoc sd : topDocs.scoreDocs) {
+                Document d = searcher.doc(sd.doc);
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("chunkId",      d.get("chunkId"));
+                m.put("articleTitle", d.get("articleTitle"));
+                m.put("pageNumber",   d.get("pageNumber"));
+                m.put("content",      d.get("content"));
+                m.put("sourceFile",   d.get("sourceFile"));
+                list.add(m);
+            }
+            list.sort(Comparator.comparing(m -> (String) m.get("chunkId")));
+            log.info("[Lucene] docId={} 청크 조회: {}건", docId, list.size());
+            return list;
         } finally {
             searcherManager.release(searcher);
         }
@@ -927,6 +1024,10 @@ class Lucene9HybridSearchService {
                                 .kindergartenName(d.get("kindergartenName"))
                                 .year(d.get("year") != null ? d.get("year") : "")
                                 .version(d.get("version") != null ? d.get("version") : "")
+                                .sourceType(d.get("sourceType"))
+                                .bbsId(d.get("bbsId"))
+                                .docId(d.get("docId"))
+                                .sourceFile(d.get("sourceFile"))
                                 .build();
                     })
                     .collect(Collectors.toList());
@@ -1130,6 +1231,10 @@ class DailyIncrementalIndexer {
     // 유치원 규칙: fullCode → SHA-256
     private final Map<String, String> kinderHashRegistry = new ConcurrentHashMap<>();
 
+    // 실패 추적: registryKey → {fileName, reason, source, failedAt}
+    private final Map<String, Map<String, Object>> failedManifest = new ConcurrentHashMap<>();
+    private static final String FAILED_FILE = "failed_manifest.json";
+
     // F100000277_광주산수초등학교병설유치원_규칙_2026_1.pdf
     private static final java.util.regex.Pattern KINDER_FILE_PATTERN =
             java.util.regex.Pattern.compile("^([A-Z])(\\d+)_(.+?)_규칙_(\\d{4})_(\\d+)\\.(pdf|hwp|hwpx)$", java.util.regex.Pattern.CASE_INSENSITIVE);
@@ -1143,6 +1248,71 @@ class DailyIncrementalIndexer {
     public void loadManifestOnStartup() {
         loadRegistry(manualHashRegistry, "manual_manifest.json");
         loadRegistry(kinderHashRegistry, "kinder_manifest.json");
+        loadFailedManifest();
+    }
+
+    private void loadFailedManifest() {
+        File f = Paths.get(indexDirPath, FAILED_FILE).toFile();
+        if (!f.exists()) return;
+        try {
+            Map<String, Map<String, Object>> saved = objectMapper.readValue(f,
+                new TypeReference<Map<String, Map<String, Object>>>() {});
+            failedManifest.putAll(saved);
+            log.info("[실패 목록] 로드 완료 ({}건)", failedManifest.size());
+        } catch (Exception e) {
+            log.error("[실패 목록] 로드 실패", e);
+        }
+    }
+
+    private synchronized void saveFailedManifest() {
+        try {
+            File f = Paths.get(indexDirPath, FAILED_FILE).toFile();
+            if (!f.getParentFile().exists()) f.getParentFile().mkdirs();
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(f, failedManifest);
+        } catch (Exception e) {
+            log.error("[실패 목록] 저장 실패", e);
+        }
+    }
+
+    private void recordFailure(String registryKey, String fileName, String reason, String source) {
+        Map<String, Object> entry = new java.util.LinkedHashMap<>();
+        entry.put("fileName", fileName);
+        entry.put("reason", reason != null ? reason : "알 수 없음");
+        entry.put("source", source);
+        entry.put("failedAt", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()));
+        failedManifest.put(registryKey, entry);
+        saveFailedManifest();
+    }
+
+    private void clearFailure(String registryKey) {
+        if (failedManifest.remove(registryKey) != null) {
+            saveFailedManifest();
+        }
+    }
+
+    public List<Map<String, Object>> getFailedDocuments() {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> e : failedManifest.entrySet()) {
+            Map<String, Object> entry = new java.util.LinkedHashMap<>(e.getValue());
+            entry.put("registryKey", e.getKey());
+            String fileName = (String) entry.get("fileName");
+            String source   = (String) entry.get("source");
+            boolean exists  = fileExistsInFolders(fileName, source);
+            entry.put("fileExists", exists);
+            result.add(entry);
+        }
+        return result;
+    }
+
+    private boolean fileExistsInFolders(String fileName, String source) {
+        if (fileName == null) return false;
+        if ("kinder".equals(source)) return findFileInFolder(kinderFolderPath, fileName) != null;
+        File f = findFileInFolder(manualFolderPath, fileName);
+        return f != null || findFileInFolder(kinderFolderPath, fileName) != null;
+    }
+
+    public void removeFailedDocument(String registryKey) {
+        clearFailure(registryKey);
     }
 
     private void loadRegistry(Map<String, String> registry, String fileName) {
@@ -1217,11 +1387,121 @@ class DailyIncrementalIndexer {
             return;
         }
         try {
+            log.info("[재색인] 해시 레지스트리 초기화 — 모든 문서 강제 재처리 시작");
+            // 해시 레지스트리 초기화 → 모든 파일이 "변경된 것"으로 인식
+            manualHashRegistry.clear();
+            saveRegistry(manualHashRegistry, "manual_manifest.json");
+            kinderHashRegistry.clear();
+            saveRegistry(kinderHashRegistry, "kinder_manifest.json");
+            // 파일 기반 Lucene 청크 삭제 (BBS 청크는 sourceType=db_bbs로 유지됨)
+            luceneService.deleteNonBbsDocuments();
             runIncrementalIndexing();
+        } catch (Exception e) {
+            log.error("[재색인] 초기화 중 오류", e);
         } finally {
             reindexing.set(false);
             log.info("[재색인] 완료");
         }
+    }
+
+    /**
+     * 특정 파일 하나만 강제 재색인.
+     * 파일명으로 manual 폴더 → kinder 폴더 순으로 탐색한 뒤 파싱·임베딩·색인 수행.
+     * 성공/실패 결과를 Map으로 반환.
+     */
+    public Map<String, Object> reindexSingleFile(String fileName) {
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("fileName", fileName);
+
+        // 1. 파일 탐색 (manual → kinder)
+        File target = findFileInFolder(manualFolderPath, fileName);
+        String source = "manual";
+        if (target == null) {
+            target = findFileInFolder(kinderFolderPath, fileName);
+            source = "kinder";
+        }
+        if (target == null) {
+            result.put("status", "error");
+            result.put("reason", "파일을 찾을 수 없습니다 (manual/kinder 폴더 모두 탐색)");
+            return result;
+        }
+        result.put("source", source);
+        result.put("path", target.getAbsolutePath());
+
+        // 2. 해당 파일의 해시 초기화 → 강제 재처리
+        Map<String, String> registry = "manual".equals(source) ? manualHashRegistry : kinderHashRegistry;
+        String registryFile = "manual".equals(source) ? "manual_manifest.json" : "kinder_manifest.json";
+        String registryKey = "kinder".equals(source) ? extractFullCode(fileName) : fileName;
+        if (registryKey == null) registryKey = fileName;
+        registry.remove(registryKey);
+        clearFailure(registryKey);
+
+        // 3. 파싱
+        log.info("[단일재색인] 파싱 시작: {}", fileName);
+        OpenDataLoaderResponse parsed = parseWithTimeout(target, 60);
+        if (parsed == null) {
+            recordFailure(registryKey, fileName, "파싱 실패(타임아웃 또는 오류)", source);
+            result.put("status", "error");
+            result.put("reason", "파싱 실패 — 청킹 실패 탭에서 오류 확인");
+            return result;
+        }
+        List<ParsedChunkDto> chunks = parsed.getChunks();
+        if (chunks.isEmpty()) {
+            result.put("status", "error");
+            result.put("reason", "파싱 성공 but 추출된 청크 없음");
+            return result;
+        }
+
+        // 4. 임베딩
+        try {
+            KindergartenPdfMeta meta = "kinder".equals(source)
+                    ? parseKindergartenMeta(target, java.nio.file.Paths.get(kinderFolderPath)) : null;
+            applyKinderPrefix(meta, chunks);
+            List<String> texts = chunks.stream().map(ParsedChunkDto::getContent).collect(Collectors.toList());
+            List<float[]> vectors = loaderClient.getBgeM3Embeddings(texts);
+            if (vectors.size() != chunks.size()) {
+                result.put("status", "error");
+                result.put("reason", "임베딩 수 불일치: chunks=" + chunks.size() + " vectors=" + vectors.size());
+                return result;
+            }
+
+            // 5. Lucene 색인
+            luceneService.indexDocumentChunks(
+                    target.getName(),  // flushEmbedBatch와 동일하게 전체 파일명 사용
+                    meta, chunks, vectors);
+
+            // 6. 해시 저장
+            String hash = calculateSha256(target);
+            registry.put(registryKey, hash);
+            saveRegistry(registry, registryFile);
+            clearFailure(registryKey);
+
+            log.info("[단일재색인] 완료: {} → {}청크", fileName, chunks.size());
+            result.put("status", "ok");
+            result.put("chunks", chunks.size());
+        } catch (Exception e) {
+            recordFailure(registryKey, fileName, e.getMessage(), source);
+            result.put("status", "error");
+            result.put("reason", e.getMessage());
+        }
+        return result;
+    }
+
+    private File findFileInFolder(String folderPath, String fileName) {
+        try {
+            return java.nio.file.Files.walk(java.nio.file.Paths.get(folderPath))
+                    .filter(p -> p.getFileName().toString().equals(fileName))
+                    .map(java.nio.file.Path::toFile)
+                    .findFirst().orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String extractFullCode(String fileName) {
+        // 파일명 패턴: {fullCode}_{유치원명}_규칙_{년도}_{버전}.hwp
+        int idx = fileName.indexOf('_');
+        return idx > 0 ? fileName.substring(0, idx) : null;
     }
 
     private OpenDataLoaderResponse parseWithTimeout(File file, int timeoutSeconds) {
@@ -1232,9 +1512,16 @@ class DailyIncrementalIndexer {
             return future.get(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
         } catch (java.util.concurrent.TimeoutException e) {
             future.cancel(true);
+            log.warn("[파싱] 타임아웃({}s) 건너뜀: {}", timeoutSeconds, file.getName());
+            return null;
+        } catch (java.util.concurrent.ExecutionException e) {
+            // HWP 라이브러리 파싱 오류 등 — null 반환으로 호출자가 recordFailure 처리
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            log.warn("[파싱] 파일 파싱 오류 건너뜀: {} — {}", file.getName(), cause.getMessage());
             return null;
         } catch (Exception e) {
-            throw new RuntimeException("파싱 실패: " + file.getName(), e);
+            log.warn("[파싱] 예상치 못한 오류 건너뜀: {} — {}", file.getName(), e.getMessage());
+            return null;
         }
     }
 
@@ -1275,7 +1562,10 @@ class DailyIncrementalIndexer {
                 if (currentHash.equals(manualHashRegistry.get(key))) { continue; }
                 log.info("[일반] 변경/신규 파싱: {}", key);
                 OpenDataLoaderResponse parsed = parseWithTimeout(pdf, 60);
-                if (parsed == null) { log.warn("[일반] 파싱 타임아웃(60s) 건너뜀: {}", key); continue; }
+                if (parsed == null) {
+                    recordFailure(key, pdf.getName(), "파싱 실패(타임아웃 또는 오류)", "manual");
+                    continue;
+                }
                 List<ParsedChunkDto> chunks = parsed.getChunks();
                 if (!chunks.isEmpty()) {
                     pendingManual.add(new PendingDoc(pdf, key, null, chunks, currentHash));
@@ -1288,6 +1578,7 @@ class DailyIncrementalIndexer {
                 }
             } catch (Exception e) {
                 log.error("[일반] 파싱 실패: {}", key, e);
+                recordFailure(key, pdf.getName(), e.getMessage(), "manual");
             }
         }
         processed += flushEmbedBatch(pendingManual, manualHashRegistry, "manual_manifest.json");
@@ -1295,7 +1586,7 @@ class DailyIncrementalIndexer {
         List<String> deleted = new ArrayList<>(manualHashRegistry.keySet());
         deleted.removeAll(currentKeys);
         for (String k : deleted) {
-            try { luceneService.deleteDocumentChunksByFullCode(k); manualHashRegistry.remove(k); log.info("[일반] 삭제: {}", k); }
+            try { luceneService.deleteDocumentChunksByFullCode(k); manualHashRegistry.remove(k); clearFailure(k); log.info("[일반] 삭제: {}", k); }
             catch (Exception e) { log.error("[일반] 삭제 실패: {}", k, e); }
         }
         if (!deleted.isEmpty()) saveRegistry(manualHashRegistry, "manual_manifest.json");
@@ -1363,7 +1654,10 @@ class DailyIncrementalIndexer {
                 if (currentHash.equals(kinderHashRegistry.get(fullCode))) { continue; }
                 log.info("[유치원] 변경/신규 파싱: {} ({})", fullCode, meta.getKindergartenName());
                 OpenDataLoaderResponse parsed = parseWithTimeout(pdf, 60);
-                if (parsed == null) { log.warn("[유치원] 파싱 타임아웃(60s) 건너뜀: {}", pdf.getName()); continue; }
+                if (parsed == null) {
+                    recordFailure(fullCode, pdf.getName(), "파싱 실패(타임아웃 또는 오류)", "kinder");
+                    continue;
+                }
                 List<ParsedChunkDto> chunks = parsed.getChunks();
                 if (!chunks.isEmpty()) {
                     pendingKinder.add(new PendingDoc(pdf, fullCode, meta, chunks, currentHash));
@@ -1376,6 +1670,7 @@ class DailyIncrementalIndexer {
                 }
             } catch (Exception e) {
                 log.error("[유치원] 파싱 실패: {}", fullCode, e);
+                recordFailure(fullCode, pdf.getName(), e.getMessage(), "kinder");
             }
         }
         processed += flushEmbedBatch(pendingKinder, kinderHashRegistry, "kinder_manifest.json");
@@ -1384,7 +1679,7 @@ class DailyIncrementalIndexer {
         List<String> deleted = new ArrayList<>(kinderHashRegistry.keySet());
         deleted.removeAll(currentKeys);
         for (String k : deleted) {
-            try { luceneService.deleteDocumentChunksByFullCode(k); kinderHashRegistry.remove(k); log.info("[유치원] 삭제: {}", k); }
+            try { luceneService.deleteDocumentChunksByFullCode(k); kinderHashRegistry.remove(k); clearFailure(k); log.info("[유치원] 삭제: {}", k); }
             catch (Exception e) { log.error("[유치원] 삭제 실패: {}", k, e); }
         }
         if (!deleted.isEmpty()) saveRegistry(kinderHashRegistry, "kinder_manifest.json");
@@ -1418,7 +1713,11 @@ class DailyIncrementalIndexer {
         int[] offsets = new int[batch.size() + 1];
         for (int i = 0; i < batch.size(); i++) {
             offsets[i] = allTexts.size();
-            batch.get(i).chunks.forEach(c -> allTexts.add(c.getContent()));
+            PendingDoc pd = batch.get(i);
+            String pfx = buildKinderPrefix(pd.meta);
+            for (ParsedChunkDto c : pd.chunks) {
+                allTexts.add(pfx.isEmpty() ? c.getContent() : pfx + c.getContent());
+            }
         }
         offsets[batch.size()] = allTexts.size();
 
@@ -1436,12 +1735,15 @@ class DailyIncrementalIndexer {
             PendingDoc doc = batch.get(i);
             List<float[]> docVectors = allVectors.subList(offsets[i], offsets[i + 1]);
             try {
+                applyKinderPrefix(doc.meta, doc.chunks);
                 luceneService.indexDocumentChunks(doc.file.getName(), doc.meta, doc.chunks, docVectors);
                 registry.put(doc.registryKey, doc.hash);
                 saveRegistry(registry, registryFile);
+                clearFailure(doc.registryKey);
                 success++;
             } catch (Exception e) {
                 log.error("[배치] 색인 실패: {}", doc.registryKey, e);
+                recordFailure(doc.registryKey, doc.file.getName(), e.getMessage(), doc.meta != null ? "kinder" : "manual");
             }
         }
         return success;
@@ -1452,6 +1754,7 @@ class DailyIncrementalIndexer {
         for (PendingDoc doc : batch) {
             try {
                 List<ParsedChunkDto> chunks = doc.chunks;
+                applyKinderPrefix(doc.meta, chunks);
                 List<float[]> vectors = new ArrayList<>();
                 // 파일 1개도 청크 수가 maxChunksPerCall 초과 시 분할 호출
                 for (int i = 0; i < chunks.size(); i += maxChunksPerCall) {
@@ -1462,9 +1765,11 @@ class DailyIncrementalIndexer {
                 luceneService.indexDocumentChunks(doc.file.getName(), doc.meta, chunks, vectors);
                 registry.put(doc.registryKey, doc.hash);
                 saveRegistry(registry, registryFile);
+                clearFailure(doc.registryKey);
                 success++;
             } catch (Exception e) {
                 log.error("[배치 fallback] 색인 실패: {}", doc.registryKey, e);
+                recordFailure(doc.registryKey, doc.file.getName(), e.getMessage(), doc.meta != null ? "kinder" : "manual");
             }
         }
         return success;
@@ -1487,6 +1792,33 @@ class DailyIncrementalIndexer {
         for (byte b : hashBytes) sb.append(String.format("%02x", b));
         return sb.toString();
     }
+
+    // ── 유치원 규칙 청크 prefix 헬퍼 ─────────────────────────────────────────
+
+    /** "[기관명 · 시도] " — meta null 또는 기관명 없으면 빈 문자열 */
+    static String buildKinderPrefix(KindergartenPdfMeta meta) {
+        if (meta == null || meta.getKindergartenName() == null || meta.getKindergartenName().isBlank())
+            return "";
+        String region = meta.getRegion();
+        return "[" + meta.getKindergartenName()
+                + (region != null && !region.isBlank() ? " · " + region : "")
+                + "] ";
+    }
+
+    /** BBS 첨부 origNm에서 유치원 규칙 패턴 감지 → "[기관명] " 반환, 아니면 null
+     *  패턴: {대문자}{숫자}+_{기관명}_규칙|규정_{연도} */
+    static String extractKinderPrefixFromFilename(String origNm) {
+        if (origNm == null || origNm.isBlank()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("^[A-Z]\\d+_(.+?)_(?:규칙|규정)_\\d{4}").matcher(origNm);
+        return m.find() ? "[" + m.group(1) + "] " : null;
+    }
+
+    /** 청크 목록 content 앞에 prefix 삽입 (임베딩 직전 1회만 호출) */
+    static void applyKinderPrefix(KindergartenPdfMeta meta, List<ParsedChunkDto> chunks) {
+        String pfx = buildKinderPrefix(meta);
+        if (!pfx.isEmpty()) chunks.forEach(c -> c.setContent(pfx + c.getContent()));
+    }
 }
 
 @Slf4j
@@ -1500,19 +1832,25 @@ class RagApiController {
     private final DailyIncrementalIndexer indexer;
     private final RagAgentOrchestratorService ragAgentService;
     private final Gemma4ClientService gemma4Service;
+    private final BbsConfigService bbsConfigService;
+    private final PostgresBbsIndexer bbsIndexer;
 
     public RagApiController(OpenDataLoaderClientService loaderClient,
                             Lucene9HybridSearchService luceneService,
                             LuceneFaqIndexService faqIndexService,
                             DailyIncrementalIndexer indexer,
                             RagAgentOrchestratorService ragAgentService,
-                            Gemma4ClientService gemma4Service) {
+                            Gemma4ClientService gemma4Service,
+                            BbsConfigService bbsConfigService,
+                            PostgresBbsIndexer bbsIndexer) {
         this.loaderClient = loaderClient;
         this.luceneService = luceneService;
         this.faqIndexService = faqIndexService;
         this.indexer = indexer;
         this.ragAgentService = ragAgentService;
         this.gemma4Service = gemma4Service;
+        this.bbsConfigService = bbsConfigService;
+        this.bbsIndexer = bbsIndexer;
     }
 
     /**
@@ -1548,6 +1886,20 @@ class RagApiController {
                 newVec.get(0)
         );
         return ResponseEntity.ok("청크 수정 및 재임베딩이 완료되었습니다.");
+    }
+
+    /**
+     * [관리자 API] 특정 파일 단독 재색인 (실패 파일 재시도용)
+     * @param body {"fileName": "R100001542_옥계초등학교병설유치원_규칙_2026_1.hwp"}
+     */
+    @PostMapping("/admin/reindex-file")
+    public ResponseEntity<Map<String, Object>> reindexSingleFile(@RequestBody Map<String, String> body) {
+        String fileName = body.get("fileName");
+        if (fileName == null || fileName.isBlank())
+            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "fileName 필드가 필요합니다."));
+        Map<String, Object> result = indexer.reindexSingleFile(fileName);
+        int status = "ok".equals(result.get("status")) ? 200 : 422;
+        return ResponseEntity.status(status).body(result);
     }
 
     /**
@@ -1678,7 +2030,142 @@ class RagApiController {
         faqIndexService.upsertFaq(faqReq);
         return ResponseEntity.ok("FAQ가 Lucene FAQ 인덱스에 영구 저장되었습니다: " + faqReq.getFaqId());
     }
+
+    // ── 게시판 색인 설정 ─────────────────────────────────────────────────────
+
+    @GetMapping("/admin/bbs-configs")
+    public ResponseEntity<List<BbsIndexConfig>> listBbsConfigs() {
+        return ResponseEntity.ok(bbsConfigService.loadAll());
+    }
+
+    @PostMapping("/admin/bbs-configs")
+    public ResponseEntity<String> addBbsConfig(@RequestBody BbsIndexConfig cfg) {
+        if (cfg.getBbsId() == null || cfg.getBbsId().isBlank())
+            return ResponseEntity.badRequest().body("bbsId 필드가 필요합니다.");
+        cfg.setAddedAt(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()));
+        bbsConfigService.add(cfg);
+        return ResponseEntity.ok(cfg.getBbsId() + " 등록 완료");
+    }
+
+    @DeleteMapping("/admin/bbs-configs/{bbsId}")
+    public ResponseEntity<String> removeBbsConfig(@PathVariable("bbsId") String bbsId) {
+        boolean removed = bbsConfigService.remove(bbsId);
+        return removed ? ResponseEntity.ok(bbsId + " 삭제 완료")
+                       : ResponseEntity.status(404).body("등록되지 않은 bbsId: " + bbsId);
+    }
+
+    @PostMapping("/admin/bbs-sync")
+    public ResponseEntity<String> triggerBbsSync() {
+        if (bbsIndexer.isSyncing())
+            return ResponseEntity.status(409).body("게시판 동기화가 이미 진행 중입니다.");
+        Thread t = new Thread(() -> bbsIndexer.syncAll(), "bbs-sync");
+        t.setDaemon(true);
+        t.start();
+        return ResponseEntity.accepted().body("게시판 동기화를 시작했습니다.");
+    }
+
+    @GetMapping("/admin/bbs-sync/status")
+    public ResponseEntity<Map<String, Object>> getBbsSyncStatus() {
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("syncing", bbsIndexer.isSyncing());
+        status.put("configs", bbsConfigService.loadAll().size());
+        return ResponseEntity.ok(status);
+    }
+
+    @GetMapping("/admin/failed-documents")
+    public ResponseEntity<List<Map<String, Object>>> listFailedDocuments() {
+        return ResponseEntity.ok(indexer.getFailedDocuments());
+    }
+
+    @DeleteMapping("/admin/failed-documents/{registryKey}")
+    public ResponseEntity<?> deleteFailedDocument(@PathVariable String registryKey) {
+        indexer.removeFailedDocument(registryKey);
+        return ResponseEntity.ok(Map.of("deleted", registryKey));
+    }
+
+    // ── 게시글 목록 ───────────────────────────────────────────────────────────
+    @GetMapping("/admin/bbs-posts")
+    public ResponseEntity<?> listBbsPosts(@RequestParam("bbsId") String bbsId) {
+        try { return ResponseEntity.ok(bbsIndexer.getBbsPosts(bbsId)); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body(e.getMessage()); }
+    }
+
+    // ── 게시글 등록 ───────────────────────────────────────────────────────────
+    @PostMapping("/admin/bbs-posts")
+    public ResponseEntity<?> createBbsPost(@RequestBody Map<String, String> body) {
+        String bbsId   = body.get("bbsId");
+        String title   = body.get("title");
+        String content = body.get("content");
+        if (bbsId == null || title == null || title.isBlank())
+            return ResponseEntity.badRequest().body("bbsId, title 필수");
+        try { return ResponseEntity.ok(bbsIndexer.createPost(bbsId, title, content)); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body("등록 실패: " + e.getMessage()); }
+    }
+
+    // ── 게시글 첨부파일 목록 ─────────────────────────────────────────────────────
+    @GetMapping("/admin/bbs-posts/{docId}/attachments")
+    public ResponseEntity<?> listPostAttachments(@PathVariable("docId") String docId) {
+        try { return ResponseEntity.ok(bbsIndexer.getPostAttachments(docId)); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body(e.getMessage()); }
+    }
+
+    // ── 단일 게시글 조회 ──────────────────────────────────────────────────────
+    @GetMapping("/admin/bbs-posts/{docId}")
+    public ResponseEntity<?> getBbsPost(@PathVariable("docId") String docId) {
+        try {
+            Map<String, Object> post = bbsIndexer.getPost(docId);
+            if (post == null) return ResponseEntity.notFound().build();
+            return ResponseEntity.ok(post);
+        } catch (Exception e) { return ResponseEntity.internalServerError().body(e.getMessage()); }
+    }
+
+    // ── 게시글 수정 ───────────────────────────────────────────────────────────
+    @PutMapping("/admin/bbs-posts/{docId}")
+    public ResponseEntity<String> updateBbsPost(
+            @PathVariable("docId") String docId,
+            @RequestBody Map<String, String> body) {
+        String title   = body.get("title");
+        String content = body.get("content");
+        if (title == null || title.isBlank()) return ResponseEntity.badRequest().body("title 필수");
+        try { bbsIndexer.updatePost(docId, title, content); return ResponseEntity.ok("수정 완료: " + docId); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body("수정 실패: " + e.getMessage()); }
+    }
+
+    // ── 게시글 색인 청크 조회 ─────────────────────────────────────────────────────
+    @GetMapping("/admin/bbs-posts/{docId}/chunks")
+    public ResponseEntity<?> listPostChunks(@PathVariable("docId") String docId) {
+        try { return ResponseEntity.ok(luceneService.getChunksByDocId(docId)); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body(e.getMessage()); }
+    }
+
+    // ── 게시글 삭제 (논리삭제 + Lucene 제거) ─────────────────────────────────────
+    @DeleteMapping("/admin/bbs-posts/{docId}")
+    public ResponseEntity<String> deleteBbsPost(@PathVariable("docId") String docId) {
+        try { bbsIndexer.deletePost(docId); return ResponseEntity.ok("게시글 삭제 완료: " + docId); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body("삭제 실패: " + e.getMessage()); }
+    }
+
+    // ── 첨부파일 등록 (multipart) ────────────────────────────────────────────────
+    @PostMapping("/admin/bbs-attach")
+    public ResponseEntity<String> attachBbsFile(
+            @RequestParam("docId") String docId,
+            @RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+        try {
+            String result = bbsIndexer.attachFile(docId, file.getOriginalFilename(), file.getBytes());
+            return ResponseEntity.ok(result);
+        } catch (Exception e) { return ResponseEntity.internalServerError().body("파일 등록 실패: " + e.getMessage()); }
+    }
+
+    // ── 첨부파일 삭제 (논리삭제 + 재색인) ───────────────────────────────────────
+    @DeleteMapping("/admin/bbs-attach")
+    public ResponseEntity<String> deleteBbsAttach(
+            @RequestParam("docId") String docId,
+            @RequestParam("filePath") String filePath) {
+        try { bbsIndexer.deleteAttachFile(docId, filePath); return ResponseEntity.ok("첨부파일 삭제 완료"); }
+        catch (Exception e) { return ResponseEntity.internalServerError().body("삭제 실패: " + e.getMessage()); }
+    }
 }
+
 
 // ============================================================================
 // 5. Gemma4 31B LLM 연동 서비스 (JDK 11 HttpClient 기반 SSE 스트리밍 & 추론)
@@ -2227,5 +2714,599 @@ class RagWebViewController {
     public String adminChunkManagerPage(Model model) {
         model.addAttribute("pageTitle", "RAG 지식베이스 및 청킹 관리 콘솔");
         return "admin/chunkManager";
+    }
+}
+
+// ============================================================================
+// 8. PostgreSQL 게시판 색인 — DTO, ConfigService, Indexer
+// ============================================================================
+
+@lombok.Data
+@lombok.NoArgsConstructor
+@lombok.AllArgsConstructor
+class BbsIndexConfig {
+    private String bbsId;
+    private String description;
+    private boolean enabled;
+    private String addedAt;
+}
+
+@Slf4j
+@org.springframework.stereotype.Service
+class BbsConfigService {
+
+    @Value("${lucene.index.dir:/data/enterprise/lucene_index}")
+    private String indexDirPath;
+
+    private static final String CONFIG_FILE = "bbs_config.json";
+    private final com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+    public List<BbsIndexConfig> loadAll() {
+        java.io.File f = Paths.get(indexDirPath, CONFIG_FILE).toFile();
+        if (!f.exists()) return new java.util.ArrayList<>();
+        try {
+            return mapper.readValue(f, new com.fasterxml.jackson.core.type.TypeReference<List<BbsIndexConfig>>() {});
+        } catch (Exception e) {
+            log.error("[BbsConfig] 로드 실패", e);
+            return new java.util.ArrayList<>();
+        }
+    }
+
+    public synchronized void saveAll(List<BbsIndexConfig> list) {
+        try {
+            java.io.File f = Paths.get(indexDirPath, CONFIG_FILE).toFile();
+            if (!f.getParentFile().exists()) f.getParentFile().mkdirs();
+            mapper.writerWithDefaultPrettyPrinter().writeValue(f, list);
+        } catch (Exception e) {
+            log.error("[BbsConfig] 저장 실패", e);
+        }
+    }
+
+    public void add(BbsIndexConfig cfg) {
+        List<BbsIndexConfig> list = loadAll();
+        list.removeIf(c -> c.getBbsId().equals(cfg.getBbsId()));
+        list.add(cfg);
+        saveAll(list);
+    }
+
+    public boolean remove(String bbsId) {
+        List<BbsIndexConfig> list = loadAll();
+        boolean removed = list.removeIf(c -> c.getBbsId().equals(bbsId));
+        if (removed) saveAll(list);
+        return removed;
+    }
+}
+
+@Slf4j
+@org.springframework.stereotype.Service
+class PostgresBbsIndexer {
+
+    @Value("${bbs.datasource.url}")
+    private String dbUrl;
+    @Value("${bbs.datasource.username}")
+    private String dbUser;
+    @Value("${bbs.datasource.password}")
+    private String dbPassword;
+    @Value("${bbs.attach.base-dir:/edufile/data/file}")
+    private String attachBaseDir;
+    @Value("${lucene.index.dir:/data/enterprise/lucene_index}")
+    private String indexDirPath;
+
+    private static final String MANIFEST_FILE = "bbs_manifest.json";
+    private static final int CHUNK_SIZE   = 600;
+    private static final int CHUNK_OVERLAP = 100;
+
+    private final com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+    private final Map<String, String> manifest = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicBoolean syncing = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private final Lucene9HybridSearchService luceneService;
+    private final OpenDataLoaderClientService loaderClient;
+    private final BbsConfigService configService;
+
+    public PostgresBbsIndexer(Lucene9HybridSearchService luceneService,
+                              OpenDataLoaderClientService loaderClient,
+                              BbsConfigService configService) {
+        this.luceneService = luceneService;
+        this.loaderClient  = loaderClient;
+        this.configService = configService;
+    }
+
+    @javax.annotation.PostConstruct
+    public void init() { loadManifest(); }
+
+    private void loadManifest() {
+        java.io.File f = Paths.get(indexDirPath, MANIFEST_FILE).toFile();
+        if (!f.exists()) return;
+        try {
+            Map<String, String> saved = mapper.readValue(f, new com.fasterxml.jackson.core.type.TypeReference<Map<String,String>>(){});
+            manifest.putAll(saved);
+            log.info("[BBS] 매니페스트 로드 완료 ({}건)", manifest.size());
+        } catch (Exception e) { log.error("[BBS] 매니페스트 로드 실패", e); }
+    }
+
+    private synchronized void saveManifest() {
+        try {
+            java.io.File f = Paths.get(indexDirPath, MANIFEST_FILE).toFile();
+            if (!f.getParentFile().exists()) f.getParentFile().mkdirs();
+            mapper.writerWithDefaultPrettyPrinter().writeValue(f, manifest);
+        } catch (Exception e) { log.error("[BBS] 매니페스트 저장 실패", e); }
+    }
+
+    /** 모든 활성 게시판 증분 동기화 */
+    public String syncAll() {
+        if (!syncing.compareAndSet(false, true)) return "이미 동기화 진행 중입니다.";
+        int indexed = 0, deleted = 0, skipped = 0;
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+            for (BbsIndexConfig cfg : configService.loadAll()) {
+                if (!cfg.isEnabled()) continue;
+                int[] result = syncBoard(cfg.getBbsId(), conn);
+                indexed += result[0]; deleted += result[1]; skipped += result[2];
+            }
+        } catch (Exception e) {
+            log.error("[BBS] 동기화 오류", e);
+            return "오류: " + e.getMessage();
+        } finally {
+            syncing.set(false);
+            saveManifest();
+        }
+        return String.format("동기화 완료 — 색인 %d건, 삭제 %d건, 스킵 %d건", indexed, deleted, skipped);
+    }
+
+    private int[] syncBoard(String bbsId, java.sql.Connection conn) throws Exception {
+        int indexed = 0, deleted = 0, skipped = 0;
+
+        // DB에서 현재 게시물 목록 조회
+        String sql =
+            "SELECT A.BBS_ID || '_' || A.PST_ORNO AS DOCID," +
+            "       TO_CHAR(A.FRST_REG_DT, 'YYYYMMDDHH24MISS') AS RDATE," +
+            "       A.BBS_ID, A.PST_ORNO, A.PST_TTL, A.PST_CN," +
+            "       A.PST_ATFL_REF_ID, A.DEL_YN, A.RGTR_ID" +
+            " FROM  t_paaa0012m A" +
+            " WHERE A.BBS_ID = ? AND A.DEL_YN = 'N'";
+
+        Map<String, String[]> dbRows = new java.util.LinkedHashMap<>();
+        try (java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, bbsId);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String docId = rs.getString("DOCID");
+                    String[] row = {
+                        rs.getString("RDATE"),
+                        rs.getString("BBS_ID"),
+                        rs.getString("PST_ORNO"),
+                        rs.getString("PST_TTL"),
+                        rs.getString("PST_CN"),
+                        rs.getString("PST_ATFL_REF_ID"),
+                        rs.getString("DEL_YN")
+                    };
+                    dbRows.put(docId, row);
+                }
+            }
+        }
+
+        // DEL_YN='Y' 또는 DB에서 사라진 게시물 제거
+        for (String docId : new java.util.ArrayList<>(manifest.keySet())) {
+            if (!docId.startsWith(bbsId + "_")) continue;
+            String[] row = dbRows.get(docId);
+            if (row == null || "Y".equals(row[6])) {
+                try { luceneService.deleteByDocId(docId); } catch (Exception ignore) {}
+                manifest.remove(docId);
+                deleted++;
+            }
+        }
+
+        // 신규/변경 게시물 색인
+        for (Map.Entry<String, String[]> entry : dbRows.entrySet()) {
+            String docId = entry.getKey();
+            String[] row = entry.getValue();
+            if ("Y".equals(row[6])) continue;
+
+            String rdate = row[0];
+            String stored = manifest.get(docId);
+            if (rdate != null && rdate.equals(stored)) { skipped++; continue; }
+
+            try {
+                indexPost(docId, row[1], row[3], row[4], row[5], conn);
+                manifest.put(docId, rdate != null ? rdate : "");
+                indexed++;
+            } catch (Exception e) {
+                log.warn("[BBS] 게시물 색인 실패: {} — {}", docId, e.getMessage());
+            }
+        }
+        log.info("[BBS] {} 동기화 완료 — 색인 {}, 삭제 {}, 스킵 {}", bbsId, indexed, deleted, skipped);
+        return new int[]{indexed, deleted, skipped};
+    }
+
+    private void indexPost(String docId, String bbsId, String title, String htmlContent,
+                           String atflRefId, java.sql.Connection conn) throws Exception {
+        // 1. 본문 HTML → 텍스트 청킹
+        String plainText = org.jsoup.Jsoup.parse(htmlContent != null ? htmlContent : "").text();
+        List<ParsedChunkDto> chunks = chunkText(docId, title, plainText);
+
+        // 2. 첨부파일 파싱 추가
+        if (atflRefId != null && !atflRefId.isBlank()) {
+            List<ParsedChunkDto> attachChunks = indexAttachments(docId, atflRefId, conn);
+            chunks.addAll(attachChunks);
+        }
+
+        if (chunks.isEmpty()) return;
+
+        // 3. BGE-M3 임베딩
+        List<String> texts = chunks.stream().map(ParsedChunkDto::getContent).collect(Collectors.toList());
+        List<float[]> vectors = loaderClient.getBgeM3Embeddings(texts);
+        if (vectors.size() != chunks.size()) {
+            log.warn("[BBS] 임베딩 수 불일치: {} vs {}", vectors.size(), chunks.size());
+            return;
+        }
+
+        // 4. Lucene 색인
+        luceneService.indexBbsChunks(docId, bbsId, title, chunks, vectors);
+    }
+
+    private List<ParsedChunkDto> chunkText(String docId, String title, String text) {
+        List<ParsedChunkDto> result = new java.util.ArrayList<>();
+        if (text == null || text.isBlank()) return result;
+        int idx = 0, chunkIdx = 0;
+        while (idx < text.length()) {
+            int end = Math.min(idx + CHUNK_SIZE, text.length());
+            String chunk = text.substring(idx, end).trim();
+            if (!chunk.isBlank()) {
+                result.add(new ParsedChunkDto(docId + "_c" + chunkIdx, chunkIdx + 1, title, chunk, null));
+                chunkIdx++;
+            }
+            if (end == text.length()) break;
+            idx = end - CHUNK_OVERLAP;
+        }
+        return result;
+    }
+
+    private List<ParsedChunkDto> indexAttachments(String docId, String atflRefId,
+                                                   java.sql.Connection conn) {
+        List<ParsedChunkDto> result = new java.util.ArrayList<>();
+        String sql = "SELECT FILE_PATH, ORGNL_FILE_NM, FILE_EXTN_NM FROM t_paaa0009m" +
+                     " WHERE ATFL_ID = ? AND RLS_SCOPE_SE_CD IN ('A','Y') AND DEL_YN = 'N'";
+        try (java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, atflRefId);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                int attIdx = 0;
+                while (rs.next()) {
+                    String filePath = attachBaseDir + rs.getString("FILE_PATH");
+                    String origNm   = rs.getString("ORGNL_FILE_NM");
+                    String extNm    = rs.getString("FILE_EXTN_NM");
+                    java.io.File f  = new java.io.File(filePath);
+                    if (!f.exists()) { log.debug("[BBS] 첨부파일 없음: {}", filePath); continue; }
+                    // 표시명: orgnl_file_nm에서 file_extn_nm 기반으로 확장자 제거
+                    String sourceFile = buildSourceFileName(origNm, extNm, f.getName());
+                    String kinderPfx = extractKinderPrefixFromFilename(origNm != null ? origNm : f.getName());
+                    // 저장 파일에 확장자가 없으면 파서가 형식 판별 못하므로 임시 링크(확장자 포함)로 파싱
+                    java.io.File parseTarget = f;
+                    java.io.File tempLink = null;
+                    if (extNm != null && !extNm.isBlank() && !f.getName().contains(".")) {
+                        tempLink = new java.io.File(f.getParent(), f.getName() + "." + extNm.toLowerCase());
+                        try {
+                            java.nio.file.Files.createLink(tempLink.toPath(), f.toPath());
+                            parseTarget = tempLink;
+                        } catch (Exception linkEx) {
+                            java.nio.file.Files.copy(f.toPath(), tempLink.toPath());
+                            parseTarget = tempLink;
+                        }
+                    }
+                    try {
+                        List<ParsedChunkDto> parsed = loaderClient.parseDocument(parseTarget, extNm).getChunks();
+                        for (int i = 0; i < parsed.size(); i++) {
+                            ParsedChunkDto c = parsed.get(i);
+                            String content = kinderPfx != null ? kinderPfx + c.getContent() : c.getContent();
+                            result.add(new ParsedChunkDto(
+                                docId + "_att_" + attIdx++,
+                                c.getPageNumber(),
+                                c.getArticleTitle(),  // PDF 파싱에서 추출한 실제 제목
+                                content,
+                                sourceFile            // 원본 파일명 (확장자 제거)
+                            ));
+                        }
+                        log.debug("[BBS] 첨부파일 색인: {} → {}청크", sourceFile, parsed.size());
+                    } catch (Exception e) {
+                        log.warn("[BBS] 첨부파일 파싱 실패: {} — {}", sourceFile, e.getMessage());
+                    } finally {
+                        if (tempLink != null && tempLink.exists()) tempLink.delete();
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[BBS] 첨부파일 조회 실패: {}", e.getMessage());
+        }
+        return result;
+    }
+
+    private static String buildSourceFileName(String origNm, String extNm, String fallback) {
+        String base = (origNm != null && !origNm.isBlank()) ? origNm : fallback;
+        if (extNm != null && !extNm.isBlank()) {
+            String suffix = extNm.startsWith(".") ? extNm : "." + extNm;
+            if (base.toLowerCase().endsWith(suffix.toLowerCase())) {
+                return base.substring(0, base.length() - suffix.length());
+            }
+        }
+        return stripExt(base);
+    }
+
+    // ── 유치원 규칙 청크 prefix 헬퍼 ─────────────────────────────────────────
+
+    /** "[기관명 · 시도] " — meta null 또는 기관명 없으면 빈 문자열 반환 */
+    private static String buildKinderPrefix(KindergartenPdfMeta meta) {
+        if (meta == null || meta.getKindergartenName() == null || meta.getKindergartenName().isBlank())
+            return "";
+        String region = meta.getRegion();
+        return "[" + meta.getKindergartenName()
+                + (region != null && !region.isBlank() ? " · " + region : "")
+                + "] ";
+    }
+
+    /** BBS 첨부 origNm에서 유치원 규칙 패턴 감지 → "[기관명] " 반환, 아니면 null
+     *  패턴: {대문자}{숫자}+_{기관명}_규칙|규정_{연도} */
+    private static String extractKinderPrefixFromFilename(String origNm) {
+        if (origNm == null || origNm.isBlank()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("^[A-Z]\\d+_(.+?)_(?:규칙|규정)_\\d{4}").matcher(origNm);
+        return m.find() ? "[" + m.group(1) + "] " : null;
+    }
+
+    /** 청크 목록 content 앞에 prefix 삽입 (임베딩 직전 1회만 호출) */
+    private static void applyKinderPrefix(KindergartenPdfMeta meta, List<ParsedChunkDto> chunks) {
+        String pfx = buildKinderPrefix(meta);
+        if (!pfx.isEmpty()) chunks.forEach(c -> c.setContent(pfx + c.getContent()));
+    }
+
+    public boolean isSyncing() { return syncing.get(); }
+
+    // ── 게시글 등록 + 색인 ────────────────────────────────────────────────────
+    public Map<String, Object> createPost(String bbsId, String title, String content) throws Exception {
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+            // 다음 pst_orno = MAX + 1
+            int nextOrno;
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COALESCE(MAX(pst_orno),0)+1 FROM t_paaa0012m WHERE bbs_id=?")) {
+                ps.setString(1, bbsId);
+                try (java.sql.ResultSet rs = ps.executeQuery()) {
+                    nextOrno = rs.next() ? rs.getInt(1) : 1;
+                }
+            }
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO t_paaa0012m (bbs_id, pst_orno, pst_ttl, pst_cn, del_yn," +
+                    " prio_pstg_yn, pst_inq_cnt, frst_reg_dt, last_modf_dt)" +
+                    " VALUES (?, ?, ?, ?, 'N', 'N', 0, NOW(), NOW())")) {
+                ps.setString(1, bbsId);
+                ps.setInt(2, nextOrno);
+                ps.setString(3, title);
+                ps.setString(4, content != null ? content : "");
+                ps.executeUpdate();
+            }
+            String docId = bbsId + "_" + nextOrno;
+            // 즉시 색인
+            indexPost(docId, bbsId, title, content != null ? content : "", null, conn);
+            manifest.put(docId, "");
+            saveManifest();
+            log.info("[BBS] 게시글 등록 완료: {} — {}", docId, title);
+            Map<String, Object> result = new java.util.LinkedHashMap<>();
+            result.put("docId", docId);
+            result.put("pstOrno", nextOrno);
+            result.put("title", title);
+            return result;
+        }
+    }
+
+    // ── 단일 게시글 조회 ───────────────────────────────────────────────────────
+    public Map<String, Object> getPost(String docId) throws Exception {
+        String[] parts = docId.split("_", 2);
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword);
+             java.sql.PreparedStatement ps = conn.prepareStatement(
+                     "SELECT pst_ttl, pst_cn, pst_atfl_ref_id FROM t_paaa0012m" +
+                     " WHERE bbs_id=? AND pst_orno=? AND del_yn='N'")) {
+            ps.setString(1, parts[0]); ps.setInt(2, Integer.parseInt(parts[1]));
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                Map<String, Object> m = new java.util.LinkedHashMap<>();
+                m.put("docId",      docId);
+                m.put("title",      rs.getString("pst_ttl"));
+                m.put("content",    rs.getString("pst_cn"));
+                m.put("atflRefId",  rs.getString("pst_atfl_ref_id"));
+                return m;
+            }
+        }
+    }
+
+    // ── 게시글 수정 + 재색인 ──────────────────────────────────────────────────
+    public void updatePost(String docId, String title, String content) throws Exception {
+        String[] parts = docId.split("_", 2);
+        String bbsId = parts[0]; String pstOrno = parts[1];
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE t_paaa0012m SET pst_ttl=?, pst_cn=?, last_modf_dt=NOW()" +
+                    " WHERE bbs_id=? AND pst_orno=?")) {
+                ps.setString(1, title);
+                ps.setString(2, content != null ? content : "");
+                ps.setString(3, bbsId);
+                ps.setInt(4, Integer.parseInt(pstOrno));
+                ps.executeUpdate();
+            }
+            String[] row = getPostRow(bbsId, pstOrno, conn);
+            if (row != null) {
+                indexPost(docId, bbsId, title, content != null ? content : "", row[2], conn);
+                manifest.put(docId, row[3] != null ? row[3] : "");
+                saveManifest();
+            }
+            log.info("[BBS] 게시글 수정 완료: {} — {}", docId, title);
+        }
+    }
+
+    // ── 게시글 논리삭제 + Lucene 제거 ──────────────────────────────────────────
+    public void deletePost(String docId) throws Exception {
+        String[] parts = docId.split("_", 2);
+        String bbsId = parts[0]; String pstOrno = parts[1];
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword);
+             java.sql.PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE t_paaa0012m SET del_yn='Y' WHERE bbs_id=? AND pst_orno=?")) {
+            ps.setString(1, bbsId); ps.setInt(2, Integer.parseInt(pstOrno));
+            int rows = ps.executeUpdate();
+            log.info("[BBS] 게시글 논리삭제: {} — DB {}건 업데이트", docId, rows);
+        }
+        luceneService.deleteByDocId(docId);
+        boolean wasMapped = manifest.remove(docId) != null;
+        saveManifest();
+        log.info("[BBS] 게시글 삭제 완료: {} — Lucene 제거, manifest={}", docId, wasMapped ? "제거" : "없음");
+    }
+
+    // ── 게시글 목록 조회 ────────────────────────────────────────────────────────
+    public List<Map<String, Object>> getBbsPosts(String bbsId) throws Exception {
+        List<Map<String, Object>> posts = new java.util.ArrayList<>();
+        String sql = "SELECT bbs_id || '_' || pst_orno AS docid, pst_orno, pst_ttl," +
+                     " del_yn, TO_CHAR(frst_reg_dt,'YYYYMMDDHH24MISS') AS rdate, pst_atfl_ref_id" +
+                     " FROM t_paaa0012m WHERE bbs_id = ? AND del_yn = 'N' ORDER BY pst_orno";
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword);
+             java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, bbsId);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new java.util.LinkedHashMap<>();
+                    String docId = rs.getString("docid");
+                    m.put("docId",      docId);
+                    m.put("pstOrno",    rs.getString("pst_orno"));
+                    m.put("title",      rs.getString("pst_ttl"));
+                    m.put("delYn",      rs.getString("del_yn"));
+                    m.put("lastModfDt", rs.getString("rdate"));
+                    m.put("atflRefId",  rs.getString("pst_atfl_ref_id"));
+                    m.put("indexed",    manifest.containsKey(docId));
+                    posts.add(m);
+                }
+            }
+        }
+        return posts;
+    }
+
+    // ── 첨부파일 목록 조회 ──────────────────────────────────────────────────────
+    public List<Map<String, Object>> getPostAttachments(String docId) throws Exception {
+        List<Map<String, Object>> list = new java.util.ArrayList<>();
+        String atflRefId = getAtflRefId(docId);
+        if (atflRefId == null) return list;
+        String sql = "SELECT file_path, orgnl_file_nm, del_yn FROM t_paaa0009m WHERE atfl_id = ?";
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword);
+             java.sql.PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, atflRefId);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new java.util.LinkedHashMap<>();
+                    m.put("filePath", rs.getString("file_path"));
+                    m.put("origName", rs.getString("orgnl_file_nm"));
+                    m.put("delYn",    rs.getString("del_yn"));
+                    list.add(m);
+                }
+            }
+        }
+        return list;
+    }
+
+    // ── 파일 첨부 등록 + 재색인 ─────────────────────────────────────────────────
+    public String attachFile(String docId, String origFileName, byte[] fileBytes) throws Exception {
+        String[] parts = docId.split("_", 2);
+        String bbsId = parts[0]; String pstOrno = parts[1];
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+            // atflRefId 없으면 UUID로 생성
+            String atflRefId = getAtflRefId(docId);
+            if (atflRefId == null || atflRefId.isBlank()) {
+                atflRefId = java.util.UUID.randomUUID().toString();
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE t_paaa0012m SET pst_atfl_ref_id=? WHERE bbs_id=? AND pst_orno=?")) {
+                    ps.setString(1, atflRefId); ps.setString(2, bbsId); ps.setInt(3, Integer.parseInt(pstOrno));
+                    ps.executeUpdate();
+                }
+            }
+            // 파일 저장: 확장자 없는 UUID 파일명 사용 (원본명·확장자는 DB에만 보존)
+            String ext = origFileName.contains(".")
+                    ? origFileName.substring(origFileName.lastIndexOf('.')) : "";
+            String storedName = java.util.UUID.randomUUID().toString();
+            String relPath = "/article/" + bbsId + "/" + pstOrno + "/" + storedName;
+            java.io.File target = new java.io.File(attachBaseDir + relPath);
+            target.getParentFile().mkdirs();
+            java.nio.file.Files.write(target.toPath(), fileBytes);
+            // t_paaa0009m 등록
+            String extName = ext.startsWith(".") ? ext.substring(1).toLowerCase() : ext.toLowerCase();
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO t_paaa0009m (atfl_id, file_path, orgnl_file_nm, rls_scope_se_cd, del_yn," +
+                    " file_sz, file_extn_nm, frst_reg_dt) VALUES (?, ?, ?, 'A', 'N', ?, ?, NOW())")) {
+                ps.setString(1, atflRefId); ps.setString(2, relPath);
+                ps.setString(3, origFileName);
+                ps.setLong(4, (long) fileBytes.length);
+                ps.setString(5, extName);
+                ps.executeUpdate();
+            }
+            log.info("[BBS] 첨부파일 저장: {} → {}", origFileName, relPath);
+            // 해당 게시물 재색인
+            String[] row = getPostRow(bbsId, pstOrno, conn);
+            if (row != null) {
+                indexPost(docId, row[0], row[1], row[2], atflRefId, conn);
+                manifest.put(docId, row[3] != null ? row[3] : "");
+                saveManifest();
+                log.info("[BBS] 첨부파일 등록 후 재색인 완료: {}", docId);
+            }
+            return "파일 등록 완료: " + origFileName;
+        }
+    }
+
+    // ── 첨부파일 삭제(논리) + 재색인 ───────────────────────────────────────────
+    public void deleteAttachFile(String docId, String filePath) throws Exception {
+        String[] parts = docId.split("_", 2);
+        String bbsId = parts[0]; String pstOrno = parts[1];
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
+            try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE t_paaa0009m SET del_yn='Y' WHERE file_path=?")) {
+                int rows = ps.executeUpdate();
+                log.info("[BBS] 첨부파일 논리삭제: {} — {}건", filePath, rows);
+            }
+            String[] row = getPostRow(bbsId, pstOrno, conn);
+            if (row != null) {
+                indexPost(docId, row[0], row[1], row[2], row[4], conn);
+                manifest.put(docId, row[3] != null ? row[3] : "");
+                saveManifest();
+                log.info("[BBS] 첨부파일 삭제 후 재색인 완료: {}", docId);
+            }
+        }
+    }
+
+    private static String stripExt(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return (dot > 0) ? name.substring(0, dot) : name;
+    }
+
+    private String getAtflRefId(String docId) throws Exception {
+        String[] parts = docId.split("_", 2);
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl, dbUser, dbPassword);
+             java.sql.PreparedStatement ps = conn.prepareStatement(
+                     "SELECT pst_atfl_ref_id FROM t_paaa0012m WHERE bbs_id=? AND pst_orno=?")) {
+            ps.setString(1, parts[0]); ps.setInt(2, Integer.parseInt(parts[1]));
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    // bbsId: [0]=title [1]=cn [2]=atflRefId [3]=rdate [4]=atflRefId(현재)
+    private String[] getPostRow(String bbsId, String pstOrno, java.sql.Connection conn) throws Exception {
+        try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                "SELECT pst_ttl, pst_cn, pst_atfl_ref_id," +
+                " TO_CHAR(frst_reg_dt,'YYYYMMDDHH24MISS') AS rdate FROM t_paaa0012m" +
+                " WHERE bbs_id=? AND pst_orno=?")) {
+            ps.setString(1, bbsId); ps.setInt(2, Integer.parseInt(pstOrno));
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                return new String[]{
+                    rs.getString("pst_ttl"),
+                    rs.getString("pst_cn"),
+                    rs.getString("pst_atfl_ref_id"),
+                    rs.getString("rdate"),
+                    rs.getString("pst_atfl_ref_id")
+                };
+            }
+        }
     }
 }

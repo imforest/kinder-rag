@@ -166,25 +166,48 @@
             container.innerHTML = '<div class="empty-box">일치하는 매뉴얼 청크가 없습니다.</div>';
             return;
         }
-        container.innerHTML = sources.map((item, idx) => `
-            <div class="source-card">
-                <div class="source-top">
-                    <span class="rank-badge">근거 \${idx + 1}</span>
-                    <button onclick="openSourcePreview(\${idx})" class="page-btn">
-                        \${item.fileName} (p.\${item.pageNumber})
-                    </button>
-                </div>
-                <h4 class="source-article">\${item.articleTitle || '본문 섹션'}</h4>
-                <p class="source-snippet">\${item.content}</p>
-            </div>
-        `).join('');
+        container.innerHTML = sources.map((item, idx) => {
+            const isBbs = item.sourceType === 'db_bbs';
+            const pstNo = item.docId ? item.docId.replace(/^[^_]+_/, '') : '';
+            // sourceFile: 신규 색인 필드. 없을 경우 articleTitle≠fileName이면 첨부파일(구버전 호환)
+            const isAttach = isBbs && (!!item.sourceFile || (item.articleTitle && item.articleTitle !== item.fileName));
+            // 파일 표시명: sourceFile 우선, 없으면 fileName(구 인덱스에서 attachment의 fileName = orgnl_file_nm)
+            const attachDisplayName = item.sourceFile || (isAttach ? item.fileName : '');
+            const refLabel = isBbs
+                ? (item.bbsId || '') + ' No.' + pstNo
+                : item.fileName + ' (p.' + item.pageNumber + ')';
+            const articleLabel = isBbs
+                ? (isAttach
+                    ? attachDisplayName + ' · ' + (item.articleTitle || '') + ' (p.' + item.pageNumber + ')'
+                    : '게시판 ' + (item.bbsId || '') + ' &middot; ' + (item.fileName || ''))
+                : (item.articleTitle || '본문 섹션');
+            const bbsBadge = isAttach
+                ? '<button onclick="openSourcePreview(' + idx + ')" class="page-btn" style="background:#EDE9FE;color:#6D28D9;border-color:#DDD6FE;">' + refLabel + '</button>'
+                : '<span class="page-btn" style="background:#EDE9FE;color:#6D28D9;border-color:#DDD6FE;cursor:default;">' + refLabel + '</span>';
+            return '<div class="source-card">'
+                + '<div class="source-top">'
+                + '<span class="rank-badge">근거 ' + (idx + 1) + '</span>'
+                + (isBbs
+                    ? bbsBadge
+                    : '<button onclick="openSourcePreview(' + idx + ')" class="page-btn">' + refLabel + '</button>')
+                + '</div>'
+                + '<h4 class="source-article">' + articleLabel + '</h4>'
+                + '<p class="source-snippet">' + (item.content || '') + '</p>'
+                + '</div>';
+        }).join('');
     }
 
     function openSourcePreview(idx) {
         const item = currentSources[idx];
         if (!item) return;
-        document.getElementById('previewDocBadge').textContent = item.fileName + ' · Page ' + item.pageNumber;
-        document.getElementById('previewArticleTitle').textContent = item.articleTitle || '원문 내용';
+        const isBbs = item.sourceType === 'db_bbs';
+        const isBbsAttach = isBbs && (!!item.sourceFile || (item.articleTitle && item.articleTitle !== item.fileName));
+        // 파일명 뱃지: sourceFile 우선, 없으면 fileName(구 인덱스에서 attachment의 fileName = orgnl_file_nm)
+        const badgeText = isBbsAttach
+            ? (item.sourceFile || item.fileName) + ' · p.' + item.pageNumber
+            : item.fileName + ' · Page ' + item.pageNumber;
+        document.getElementById('previewDocBadge').textContent = badgeText;
+        document.getElementById('previewArticleTitle').textContent = item.articleTitle || item.fileName || '원문 내용';
         document.getElementById('previewHighlightText').textContent = item.content;
         const panel = document.getElementById('previewPanel');
         panel.classList.remove('hidden');

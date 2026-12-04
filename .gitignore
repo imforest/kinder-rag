@@ -8,6 +8,7 @@
 *.tar.gz
 *.rar
 dist_build/rag-springboot-opc/target/
+**/application-*.properties
 
 # Maven
 target/

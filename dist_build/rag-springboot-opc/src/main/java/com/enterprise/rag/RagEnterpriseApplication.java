@@ -2,6 +2,7 @@ package com.enterprise.rag;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -249,18 +250,34 @@ class OpenDataLoaderClientService {
             Config config = new Config();
             config.setOutputFolder(outputDir.toAbsolutePath().toString());
             config.setGenerateMarkdown(true);
-            config.setGenerateJSON(persistOutput); // 보존 모드일 때만 JSON도 생성
+            config.setGenerateJSON(true); // JSON 기반 청킹을 위해 항상 생성 (임시 폴더는 finally에서 삭제됨)
             config.setGenerateHtml(false);
 
             OpenDataLoaderPDF.processFile(pdfFile.getAbsolutePath(), config);
 
             String baseName = pdfFile.getName().replaceAll("(?i)\\.pdf$", "");
+            Path jsonPath = outputDir.resolve(baseName + ".json");
             Path mdPath = outputDir.resolve(baseName + ".md");
-            String markdownText = Files.exists(mdPath)
-                    ? Files.readString(mdPath, StandardCharsets.UTF_8)
-                    : "";
 
-            List<ParsedChunkDto> chunks = splitMarkdownIntoArticleChunks(pdfFile.getName(), markdownText);
+            List<ParsedChunkDto> chunks = null;
+            if (Files.exists(jsonPath)) {
+                try {
+                    JsonNode root = new ObjectMapper().readTree(jsonPath.toFile());
+                    List<Block> blocks = flattenJsonToBlocks(root);
+                    chunks = splitBlocksIntoArticleChunks(pdfFile.getName(), blocks);
+                    log.info("[OpenDataLoader Java] JSON 기반 청킹: {} ({}청크, 블록 {}개)",
+                            pdfFile.getName(), chunks.size(), blocks.size());
+                } catch (Exception jsonEx) {
+                    log.warn("[OpenDataLoader Java] JSON 청킹 실패, MD 폴백 사용: {}", pdfFile.getName(), jsonEx);
+                    chunks = null;
+                }
+            }
+            if (chunks == null) {
+                String markdownText = Files.exists(mdPath)
+                        ? Files.readString(mdPath, StandardCharsets.UTF_8)
+                        : "";
+                chunks = splitMarkdownIntoArticleChunks(pdfFile.getName(), markdownText);
+            }
             int maxPage = chunks.stream().mapToInt(ParsedChunkDto::getPageNumber).max().orElse(1);
 
             log.info("[OpenDataLoader Java] PDF 파싱 완료: {} ({}청크, 출력={})",
@@ -570,6 +587,300 @@ class OpenDataLoaderClientService {
         }
 
         return result;
+    }
+
+    /** OpenDataLoader JSON의 블록 단위 표현 — 실제 PDF 페이지 번호 유지 */
+    private static class Block {
+        int page;
+        String type;     // paragraph, list_item, heading, caption, table
+        String content;
+        Block(int page, String type, String content) {
+            this.page = page; this.type = type; this.content = content;
+        }
+    }
+
+    /**
+     * OpenDataLoader JSON 트리를 읽기 순서의 Block 리스트로 평탄화.
+     * - skip: footer, header, image
+     * - content 보유 블록(paragraph, list item, heading, caption) → Block 1개
+     * - list → list items[] 재귀
+     * - text block → kids[] 재귀
+     * - table → rows[].cells[].kids[] 평탄화하여 "cell | cell\ncell | cell" 한 Block으로 압축
+     * - caption의 linked content id로 연결된 table에는 "[캡션]" prefix 부여
+     */
+    private List<Block> flattenJsonToBlocks(JsonNode root) {
+        List<Block> blocks = new ArrayList<>();
+        if (root == null) return blocks;
+
+        // Pass 1: 캡션 → 연결된 table id 맵
+        Map<Integer, String> captionByTableId = new HashMap<>();
+        collectCaptions(root, captionByTableId);
+
+        // Pass 2: DFS 평탄화
+        JsonNode kids = root.get("kids");
+        if (kids != null && kids.isArray()) {
+            for (JsonNode k : kids) flattenNode(k, blocks, captionByTableId);
+        }
+        return blocks;
+    }
+
+    private void collectCaptions(JsonNode node, Map<Integer, String> out) {
+        if (node == null) return;
+        if (node.isArray()) {
+            for (JsonNode c : node) collectCaptions(c, out);
+            return;
+        }
+        if (!node.isObject()) return;
+        String type = textOrNull(node, "type");
+        if ("caption".equals(type)) {
+            JsonNode linkedId = node.get("linked content id");
+            JsonNode content = node.get("content");
+            if (linkedId != null && linkedId.isInt() && content != null && content.isTextual()) {
+                out.put(linkedId.intValue(), content.textValue().trim());
+            }
+        }
+        // 재귀 범위: kids, list items, rows, cells
+        for (String arrKey : new String[]{"kids", "list items", "rows", "cells"}) {
+            JsonNode arr = node.get(arrKey);
+            if (arr != null) collectCaptions(arr, out);
+        }
+    }
+
+    private void flattenNode(JsonNode node, List<Block> out, Map<Integer, String> captionByTableId) {
+        if (node == null || !node.isObject()) return;
+        String type = textOrNull(node, "type");
+        if (type == null) return;
+        // skip 블록
+        if (type.equals("footer") || type.equals("header") || type.equals("image")) return;
+
+        int page = node.has("page number") && node.get("page number").isInt()
+                ? node.get("page number").intValue() : 1;
+
+        if (type.equals("table")) {
+            StringBuilder sb = new StringBuilder();
+            // 캡션이 있으면 prefix
+            JsonNode idNode = node.get("id");
+            if (idNode != null && idNode.isInt()) {
+                String cap = captionByTableId.get(idNode.intValue());
+                if (cap != null && !cap.isEmpty()) sb.append("[").append(cap).append("]\n");
+            }
+            JsonNode rows = node.get("rows");
+            if (rows != null && rows.isArray()) {
+                for (JsonNode row : rows) {
+                    List<String> cellTexts = new ArrayList<>();
+                    JsonNode cells = row.get("cells");
+                    if (cells != null && cells.isArray()) {
+                        for (JsonNode cell : cells) {
+                            cellTexts.add(collectCellText(cell));
+                        }
+                    }
+                    sb.append(String.join(" | ", cellTexts)).append("\n");
+                }
+            }
+            String content = sb.toString().trim();
+            if (!content.isEmpty()) out.add(new Block(page, "table", content));
+            return; // 테이블 내부로 재진입 금지
+        }
+
+        if (type.equals("caption")) {
+            // 테이블에 prefix로 흡수되었으므로 독립 블록으로 추가하지 않음
+            return;
+        }
+
+        // content 직접 보유 타입
+        if (type.equals("paragraph") || type.equals("list item") || type.equals("heading")) {
+            String c = textOrNull(node, "content");
+            if (c != null && !c.trim().isEmpty()) {
+                out.add(new Block(page, type.replace(' ', '_'), c.trim()));
+            }
+            // heading 등은 kids 보유 가능 — 재귀 진행
+        }
+
+        // 컨테이너 재귀
+        JsonNode listItems = node.get("list items");
+        if (listItems != null && listItems.isArray()) {
+            for (JsonNode li : listItems) flattenNode(li, out, captionByTableId);
+        }
+        JsonNode kids = node.get("kids");
+        if (kids != null && kids.isArray()) {
+            for (JsonNode k : kids) flattenNode(k, out, captionByTableId);
+        }
+    }
+
+    private String collectCellText(JsonNode cell) {
+        StringBuilder sb = new StringBuilder();
+        collectAllContent(cell, sb);
+        return sb.toString().trim().replaceAll("\\s+", " ");
+    }
+
+    private void collectAllContent(JsonNode node, StringBuilder sb) {
+        if (node == null) return;
+        if (node.isArray()) {
+            for (JsonNode c : node) collectAllContent(c, sb);
+            return;
+        }
+        if (!node.isObject()) return;
+        JsonNode content = node.get("content");
+        if (content != null && content.isTextual()) {
+            if (sb.length() > 0) sb.append(" ");
+            sb.append(content.textValue().trim());
+        }
+        for (String arrKey : new String[]{"kids", "list items"}) {
+            JsonNode arr = node.get(arrKey);
+            if (arr != null) collectAllContent(arr, sb);
+        }
+    }
+
+    private String textOrNull(JsonNode node, String field) {
+        JsonNode v = node.get(field);
+        return (v != null && v.isTextual()) ? v.textValue() : null;
+    }
+
+    /**
+     * Block 리스트를 조문/섹션/문단 폭포수로 청킹.
+     * MD 기반 splitMarkdownIntoArticleChunks 와 동일 룰, 단 페이지는 각 Block의 실제 page 사용.
+     * 표(type=table) 블록은 원자 단위로 유지 (분할 금지 / mergeShortChunks 제외).
+     */
+    private List<ParsedChunkDto> splitBlocksIntoArticleChunks(String fileName, List<Block> blocks) {
+        List<ParsedChunkDto> result = new ArrayList<>();
+        if (blocks == null || blocks.isEmpty()) return result;
+
+        Pattern articlePattern = Pattern.compile("^(?:#+\\s*)?(제\\s*\\d+\\s*조(?:의\\s*\\d+)?(?:\\s*[\\(\\[][^\\)\\]]+[\\)\\]])?)");
+        Pattern chapterPattern = Pattern.compile("^제\\s*\\d+\\s*장");
+        Pattern sectionPattern = Pattern.compile("^(#{1,4}\\s+.+|\\d+\\.\\s*.+|[가-힣]{1,2}\\.\\s*.+)");
+
+        // [1단계] 제N조 패턴
+        TreeMap<Integer, String> chapterMap = new TreeMap<>();
+        List<int[]> articleRanges = new ArrayList<>(); // {startIdx, endIdx(exclusive)}
+        List<String> articleTitles = new ArrayList<>();
+
+        for (int i = 0; i < blocks.size(); i++) {
+            String c = blocks.get(i).content;
+            if (chapterPattern.matcher(c).find()) chapterMap.put(i, c.trim());
+            Matcher m = articlePattern.matcher(c);
+            if (m.find()) {
+                if (!articleRanges.isEmpty()) articleRanges.get(articleRanges.size() - 1)[1] = i;
+                articleRanges.add(new int[]{i, blocks.size()});
+                articleTitles.add(m.group(1).trim());
+            }
+        }
+
+        if (!articleRanges.isEmpty()) {
+            for (int j = 0; j < articleRanges.size(); j++) {
+                int[] r = articleRanges.get(j);
+                int startIdx = r[0], endIdx = r[1];
+                String articleTitle = articleTitles.get(j);
+                Map.Entry<Integer, String> chapterEntry = chapterMap.floorEntry(startIdx);
+                if (chapterEntry != null) articleTitle = chapterEntry.getValue() + " > " + articleTitle;
+
+                StringBuilder sb = new StringBuilder();
+                for (int k = startIdx; k < endIdx; k++) {
+                    if (sb.length() > 0) sb.append("\n\n");
+                    sb.append(blocks.get(k).content);
+                }
+                result.add(new ParsedChunkDto(
+                        fileName + "#C" + (j + 1),
+                        blocks.get(startIdx).page,
+                        articleTitle,
+                        sb.toString().trim(),
+                        null
+                ));
+            }
+            return mergeShortBlockChunks(result, blocks, articleRanges, fileName);
+        }
+
+        // [2단계] heading 또는 섹션 패턴
+        List<int[]> sectionRanges = new ArrayList<>();
+        List<String> sectionTitles = new ArrayList<>();
+        for (int i = 0; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            boolean isSection = "heading".equals(b.type) || sectionPattern.matcher(b.content).find();
+            if (isSection) {
+                if (!sectionRanges.isEmpty()) sectionRanges.get(sectionRanges.size() - 1)[1] = i;
+                sectionRanges.add(new int[]{i, blocks.size()});
+                sectionTitles.add(firstLine(b.content).trim());
+            }
+        }
+
+        int chunkIdx = 1;
+        if (!sectionRanges.isEmpty()) {
+            for (int j = 0; j < sectionRanges.size(); j++) {
+                int[] r = sectionRanges.get(j);
+                int startIdx = r[0], endIdx = r[1];
+                int basePage = blocks.get(startIdx).page;
+
+                StringBuilder sb = new StringBuilder();
+                for (int k = startIdx; k < endIdx; k++) {
+                    if (sb.length() > 0) sb.append("\n\n");
+                    sb.append(blocks.get(k).content);
+                }
+                String sectionContent = sb.toString().trim();
+                String title = sectionTitles.get(j);
+
+                if (sectionContent.length() <= MAX_CHUNK_CHARS) {
+                    result.add(new ParsedChunkDto(
+                            fileName + "#C" + chunkIdx++, basePage, title, sectionContent, null));
+                } else {
+                    List<ParsedChunkDto> subs = splitByParagraph(fileName, title, sectionContent, basePage, chunkIdx);
+                    chunkIdx += subs.size();
+                    result.addAll(subs);
+                }
+            }
+            return mergeShortChunks(result, fileName);
+        }
+
+        // [fallback] 문단 분할
+        StringBuilder all = new StringBuilder();
+        for (Block b : blocks) {
+            if (all.length() > 0) all.append("\n\n");
+            all.append(b.content);
+        }
+        result.addAll(splitByParagraph(fileName, "본문", all.toString(), blocks.get(0).page, 1));
+        return mergeShortChunks(result, fileName);
+    }
+
+    private String firstLine(String s) {
+        int nl = s.indexOf('\n');
+        return nl < 0 ? s : s.substring(0, nl);
+    }
+
+    /**
+     * 조문 청크 전용 병합: MIN_CHUNK_CHARS 미만 청크는 다음과 병합하되,
+     * 표(table) 블록을 포함하는 청크는 짧아도 유지.
+     */
+    private List<ParsedChunkDto> mergeShortBlockChunks(List<ParsedChunkDto> chunks,
+                                                       List<Block> blocks,
+                                                       List<int[]> ranges,
+                                                       String fileName) {
+        if (chunks.size() <= 1) return chunks;
+        List<ParsedChunkDto> result = new ArrayList<>();
+        int i = 0;
+        while (i < chunks.size()) {
+            ParsedChunkDto cur = chunks.get(i);
+            String content = cur.getContent();
+            int page = cur.getPageNumber();
+            String title = cur.getArticleTitle();
+
+            while (content.length() < MIN_CHUNK_CHARS
+                    && i + 1 < chunks.size()
+                    && !rangeContainsTable(blocks, ranges.get(i))
+                    && !rangeContainsTable(blocks, ranges.get(i + 1))) {
+                i++;
+                content = content + "\n\n" + chunks.get(i).getContent();
+            }
+            result.add(new ParsedChunkDto(
+                    fileName + "#C" + (result.size() + 1),
+                    page, title, content.trim(), null));
+            i++;
+        }
+        return result;
+    }
+
+    private boolean rangeContainsTable(List<Block> blocks, int[] range) {
+        for (int k = range[0]; k < range[1]; k++) {
+            if ("table".equals(blocks.get(k).type)) return true;
+        }
+        return false;
     }
 
     /**
